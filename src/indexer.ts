@@ -260,9 +260,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
   async read(): Promise<Snapshot<T>> {
     // One transaction, so a reset can't land between the checkpoint and its entries
     const { checkpoint: cp, entries: saved } = await this.storage.getScan(this.ns)
-    if (!cp?.finalizedHead) return this.snapshot('idle', cp, [], [])
+    // Judged against this caller's floor: a scan saved to another floor may not be complete for it
+    const floor = { floor: this.floor }
+    if (!cp?.finalizedHead) return this.snapshot('idle', cp, [], [], floor)
     const entries = saved.map((e) => fromStored<T>(e))
-    return this.snapshot('saved', cp, entries.sort(byNewest), [])
+    return this.snapshot('saved', cp, entries.sort(byNewest), [], floor)
   }
 
   /**
@@ -318,6 +320,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     await this.locks.request(this.lockName, signal ? { signal } : {}, async () => {
       if (when && !(await when())) return
       const cps = await this.storage.listCheckpoints(this.opts.id)
+      // Cancelled after getting the lock: still nothing deleted
+      signal?.throwIfAborted()
       await this.storage.deleteNamespaces(cps.map((c) => c.ns))
     })
   }
@@ -396,7 +400,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const down = big(cp?.scannedDownTo)
     // The entries go up to the stored head even when the RPC's latest block is lower
     const latest =
-      extra.latest !== undefined && head !== undefined && head > extra.latest ? head : extra.latest
+      head !== undefined && (extra.latest === undefined || head > extra.latest) ? head : extra.latest
     const complete = !!cp?.stopped || (floor !== undefined && down !== undefined && down <= floor)
     let progress = 0
     if (complete) progress = 1
@@ -456,7 +460,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         ...(floor !== undefined ? { floor } : {}),
       })
 
-    const commit = async (next: StoredCheckpoint, entries: readonly Entry<T>[]) => {
+    const commit = async (
+      next: StoredCheckpoint,
+      entries: readonly Entry<T>[],
+      replaces?: readonly string[],
+    ) => {
       signal?.throwIfAborted()
       const stamped = { ...next, updatedAt: Math.max(Date.now(), cp.updatedAt + 1) }
       try {
@@ -464,6 +472,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           stamped,
           entries.map((e) => toStored(ns, e)),
           expected,
+          replaces,
         )
       } catch (e) {
         if (e instanceof ConflictError || signal?.aborted) throw e
@@ -494,13 +503,14 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         }
       }
       if (cp.rpcKey !== rpcKey) cp = { ...cp, rpcKey, chunkSize: initialChunk.toString() }
-      // One generation per id: this version claims it first (so a lower one refuses to write),
-      // then the lower versions are deleted
-      if (older.length) {
-        await commit(cp, [])
-        signal?.throwIfAborted()
-        await storage.deleteNamespaces(older.map((c) => c.ns))
-      }
+      // One generation per id: this version's checkpoint replaces the lower versions in one
+      // transaction, so a cancelled run leaves either both or neither
+      if (older.length)
+        await commit(
+          cp,
+          [],
+          older.map((c) => c.ns),
+        )
     } catch (e) {
       if (signal?.aborted || isAbort(e)) return snap('aborted')
       if (e instanceof ConflictError) return snap('error', 'This scan was changed elsewhere (another tab, or a reset), so this run stopped.')

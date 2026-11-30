@@ -75,6 +75,8 @@ export interface ScanStorage {
     checkpoint: StoredCheckpoint,
     entries: readonly StoredEntry[],
     expected: number | undefined,
+    /** Namespaces deleted in the same transaction (the versions this one replaces). */
+    replaces?: readonly string[],
   ): Promise<void>
   /** Deletes the checkpoints and entries of these namespaces, in one transaction. */
   deleteNamespaces(namespaces: readonly string[]): Promise<void>
@@ -190,7 +192,7 @@ export function indexedDBStorage(
       ])
       return checkpoint ? { checkpoint, entries } : { entries }
     },
-    async commit(checkpoint, entries, expected) {
+    async commit(checkpoint, entries, expected, replaces = []) {
       const tx = (await db()).transaction([CHECKPOINTS, ENTRIES], 'readwrite')
       const finished = done(tx)
       const checkpoints = tx.objectStore(CHECKPOINTS)
@@ -206,6 +208,10 @@ export function indexedDBStorage(
         } else {
           const store = tx.objectStore(ENTRIES)
           // put() throws synchronously for a value that can't be cloned: abort, so nothing lands
+          for (const ns of replaces) {
+            checkpoints.delete(ns)
+            store.delete(nsRange(ns))
+          }
           for (const e of entries) store.put(e)
           checkpoints.put(checkpoint)
         }
@@ -252,7 +258,7 @@ export function memoryStorage(): ScanStorage {
       const list = structuredClone([...(entries.get(ns)?.values() ?? [])])
       return checkpoint ? { checkpoint, entries: list } : { entries: list }
     },
-    async commit(checkpoint, list, expected) {
+    async commit(checkpoint, list, expected, replaces = []) {
       const sameId = [...checkpoints.values()].filter((c) => c.id === checkpoint.id)
       const refused = conflict(checkpoint, expected, checkpoints.get(checkpoint.ns), sameId)
       if (refused) throw new ConflictError(refused)
@@ -260,6 +266,10 @@ export function memoryStorage(): ScanStorage {
       const cloned = structuredClone(list)
       const map = entries.get(checkpoint.ns) ?? new Map<string, StoredEntry>()
       for (const e of cloned) map.set(`${e.block}:${e.logIndex}`, e)
+      for (const ns of replaces) {
+        checkpoints.delete(ns)
+        entries.delete(ns)
+      }
       entries.set(checkpoint.ns, map)
       checkpoints.set(checkpoint.ns, structuredClone(checkpoint))
     },

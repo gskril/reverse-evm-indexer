@@ -411,7 +411,7 @@ describe('seventh review', () => {
 })
 
 describe('eighth review', () => {
-  it('a new version cancelled while it claims the id keeps the old one', async () => {
+  it('a new version cancelled while it claims the id replaces the old one whole, or not at all', async () => {
     const c = chain()
     const storage = memoryStorage()
     await indexer(c, { storage, version: 1 }).run()
@@ -424,7 +424,10 @@ describe('eighth review', () => {
     }
     const r = await indexer(c, { storage, version: 2 }).run({ signal: ctrl.signal })
     expect(r.status).toBe('aborted')
-    expect((await indexer(c, { storage, version: 1 }).read()).entries).toHaveLength(4)
+    // The claim landed, and with it the old version's deletion: the upgrade happened whole
+    const ids = (await storage.listCheckpoints('edge:transfers')).map((cp) => cp.version)
+    expect(ids).toEqual([2])
+    expect((await indexer(c, { storage, version: 1 }).read()).entries).toEqual([])
   })
 
   it('reads the checkpoint and its entries together', async () => {
@@ -492,5 +495,34 @@ describe('eighth review', () => {
     expect((await ix.read()).entries).toHaveLength(4)
     await ix.reset({ when: () => true })
     expect((await ix.read()).status).toBe('idle')
+  })
+})
+
+describe('ninth review', () => {
+  it('a reset cancelled after it gets the lock deletes nothing', async () => {
+    const c = chain()
+    const storage = memoryStorage()
+    const ix = indexer(c, { storage })
+    await ix.run()
+    const ctrl = new AbortController()
+    const list = storage.listCheckpoints.bind(storage)
+    storage.listCheckpoints = async (id) => {
+      ctrl.abort()
+      return list(id)
+    }
+    await expect(ix.reset({ signal: ctrl.signal })).rejects.toThrow()
+    storage.listCheckpoints = list
+    expect((await ix.read()).entries).toHaveLength(4)
+  })
+
+  it('read() judges a saved scan against its own floor, and gives latestBlock', async () => {
+    const c = chain()
+    const dbName = freshDb()
+    await indexer(c, { dbName, floor: 10_000n }).run()
+    const lower = await indexer(c, { dbName, floor: 100n }).read()
+    expect(lower.complete).toBe(false)
+    const higher = await indexer(c, { dbName, floor: 20_000n }).read()
+    expect(blocks(higher.entries)).toEqual([25_000n])
+    expect(higher.latestBlock).toBe(higher.finalizedHead)
   })
 })
