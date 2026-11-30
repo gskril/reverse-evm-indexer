@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>reverse-evm-indexer example</title>
+    <style>
+      body { font: 14px/1.5 system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+      form { display: grid; grid-template-columns: 9rem 1fr; gap: .4rem .8rem; align-items: center; }
+      input { font: inherit; padding: .3rem .4rem; }
+      .buttons { grid-column: 2; display: flex; gap: .5rem; }
+      progress { width: 100%; margin-top: 1rem; }
+      #status { color: #555; }
+      body[data-status='error'] #status { color: #b00; }
+      ol { font: 12px/1.6 ui-monospace, monospace; padding-left: 2rem; }
+    </style>
+  </head>
+  <body>
+    <h1>Transfers received, newest first</h1>
+    <p>
+      Scans an ERC-20's <code>Transfer</code> logs to one address, from the chain tip back to a date,
+      with only the RPC you enter. Results are kept in IndexedDB: reload and it picks up where it
+      stopped. Open a second tab: only one scans, the other follows.
+    </p>
+    <form id="form">
+      <label for="rpcUrl">RPC URL</label><input id="rpcUrl" name="rpcUrl" required />
+      <label for="token">Token</label><input id="token" name="token" required />
+      <label for="recipient">Recipient</label><input id="recipient" name="recipient" required />
+      <label for="since">Since</label><input id="since" name="since" type="date" required />
+      <div class="buttons">
+        <button type="submit">Start</button>
+        <button type="button" id="stop">Stop</button>
+        <button type="button" id="reset">Delete saved scan</button>
+      </div>
+    </form>
+    <progress id="bar" max="1" value="0"></progress>
+    <p id="status"></p>
+    <h2><span id="count">0</span> transfers</h2>
+    <ol id="list"></ol>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
