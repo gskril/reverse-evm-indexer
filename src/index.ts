@@ -2,23 +2,15 @@ export {
   createReverseIndexer,
   ReverseIndexer,
   type Entry,
-  type Floor,
   type IndexedLog,
   type ReverseIndexerOptions,
   type RunOptions,
   type ScanStatus,
   type Snapshot,
 } from './indexer'
-export {
-  ConflictError,
-  indexedDBStorage,
-  isNewerScan,
-  memoryStorage,
-  type ScanStorage,
-  type StoredCheckpoint,
-  type StoredEntry,
-} from './storage'
-export { findBlockByTimestamp, findDeploymentBlock } from './blocks'
+/** For tests: pass as `storage` to keep a scan in memory. */
+export { memoryStorage } from './storage'
+export { findDeploymentBlock } from './blocks'
 export {
   classifyLogError,
   errorInfo,

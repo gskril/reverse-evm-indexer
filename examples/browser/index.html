@@ -18,7 +18,7 @@
   <body>
     <h1>Transfers received, newest first</h1>
     <p>
-      Scans an ERC-20's <code>Transfer</code> logs to one address, from the chain tip back to a date,
+      Scans an ERC-20's <code>Transfer</code> logs to one address, from the chain tip back to a block,
       with only the RPC you enter. Results are kept in IndexedDB: reload and it picks up where it
       stopped. Open a second tab: only one scans, the other follows.
     </p>
@@ -26,7 +26,7 @@
       <label for="rpcUrl">RPC URL</label><input id="rpcUrl" name="rpcUrl" required />
       <label for="token">Token</label><input id="token" name="token" required />
       <label for="recipient">Recipient</label><input id="recipient" name="recipient" required />
-      <label for="since">Since</label><input id="since" name="since" type="date" required />
+      <label for="fromBlock">From block</label><input id="fromBlock" name="fromBlock" inputmode="numeric" required />
       <div class="buttons">
         <button type="submit">Start</button>
         <button type="button" id="stop">Stop</button>

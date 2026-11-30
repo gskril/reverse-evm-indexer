@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto'
 import { type Address, getAddress } from 'viem'
 import { describe, expect, it } from 'vitest'
 
-import { type Entry, createReverseIndexer } from '../src'
+import { type Entry, createReverseIndexer, findDeploymentBlock } from '../src'
 import { MockChain, createdEvent, timestampOf, transferEvent } from './mock-chain'
 
 const TOKEN = getAddress('0x1111111111111111111111111111111111111111')
@@ -210,23 +210,12 @@ describe('scan', () => {
 })
 
 describe('floors', () => {
-  it('resolves a timestamp floor once', async () => {
-    const c = chain()
-    const ix = indexer(c, { floor: { timestamp: timestampOf(1_000n) } })
-    const result = await ix.run()
-    expect(result.floor).toBe(1_000n)
-    expect(blocks(result.entries)).toEqual([25_000n, 15_000n, 1_500n])
-    const calls = c.calls.eth_getBlockByNumber
-    c.head = 30_100n
-    await ix.run()
-    expect(c.calls.eth_getBlockByNumber! - calls!).toBe(1)
-  })
-
-  it('resolves a deployment floor', async () => {
+  it('findDeploymentBlock finds a floor for a contract', async () => {
     const c = chain()
     c.code.set(TOKEN.toLowerCase() as Address, 1_234n)
-    const result = await indexer(c, { floor: { deployment: TOKEN } }).run()
-    expect(result.floor).toBe(1_234n)
+    const floor = await findDeploymentBlock(c.client(), TOKEN)
+    expect(floor).toBe(1_234n)
+    const result = await indexer(c, { floor }).run()
     expect(blocks(result.entries)).toEqual([25_000n, 15_000n, 1_500n])
   })
 
@@ -240,7 +229,7 @@ describe('floors', () => {
 })
 
 describe('versions', () => {
-  it('re-indexes a new version and deletes the old one once it is complete', async () => {
+  it('re-indexes a new version and deletes the old one when it starts', async () => {
     const c = chain()
     const dbName = freshDb()
     const v1 = indexer(c, { dbName, version: 1 })
@@ -253,16 +242,15 @@ describe('versions', () => {
     })
     expect((await v2.read()).status).toBe('idle')
 
-    // Interrupted: v1 is kept until v2 is complete
+    // Even an interrupted run replaces v1: only one copy is kept
     c.fail('eth_getLogs', { code: -32601, message: 'method not found' })
     const partial = await v2.run()
     expect(partial.status).toBe('error')
-    expect((await v1.read()).entries).toHaveLength(4)
+    expect((await v1.read()).status).toBe('idle')
 
     const done = await v2.run()
     expect(done.complete).toBe(true)
     expect(done.entries[0]!.value).toEqual({ doubled: 50_000n })
-    expect((await v1.read()).status).toBe('idle')
   })
 
   it('reset deletes every version', async () => {
@@ -291,8 +279,9 @@ describe('one scan at a time', () => {
     expect(rb.status).toBe('done')
     expect(blocks(rb.entries)).toEqual(blocks(ra.entries))
     expect(statusesB[0]).toBe('following')
-    // Exactly one scan's worth of requests: no range fetched twice
-    const keys = c.ranges.map(([x, y]) => `${x}-${y}`)
+    // One scan's worth of requests below the tip: no saved range fetched twice. (A follower
+    // that misses the leader's last message refreshes, which re-reads only the tip window.)
+    const keys = c.ranges.filter(([, y]) => y <= 29_990n).map(([x, y]) => `${x}-${y}`)
     expect(new Set(keys).size).toBe(keys.length)
   })
 

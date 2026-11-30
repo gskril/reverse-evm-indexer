@@ -1,31 +1,7 @@
-// Finding a floor block: the first block at or after a time, or the block a contract was
-// deployed in. Both are binary searches, about 25 requests on Mainnet.
+// Finding a floor: the block a contract was deployed in, by binary search (about 25 requests on
+// Mainnet). Find it once and keep it; pass the number as `floor`.
 import type { Address, Client } from 'viem'
-import { getBlock, getBlockNumber, getCode } from 'viem/actions'
-
-/**
- * The first block whose timestamp is at or after `timestamp` (seconds, or a Date), searching up
- * to `latest`. A time after `latest` gives `latest + 1`.
- */
-export async function findBlockByTimestamp(
-  client: Client,
-  timestamp: bigint | number | Date,
-  opts: { latest?: bigint } = {},
-): Promise<bigint> {
-  const target =
-    timestamp instanceof Date ? BigInt(Math.floor(timestamp.getTime() / 1000)) : BigInt(timestamp)
-  const latest = opts.latest ?? (await getBlockNumber(client, { cacheTime: 0 }))
-  const time = async (n: bigint) => (await getBlock(client, { blockNumber: n })).timestamp
-  if ((await time(latest)) < target) return latest + 1n
-  let lo = 0n
-  let hi = latest
-  while (lo < hi) {
-    const mid = (lo + hi) / 2n
-    if ((await time(mid)) < target) lo = mid + 1n
-    else hi = mid
-  }
-  return lo
-}
+import { getBlockNumber, getCode } from 'viem/actions'
 
 /**
  * The block a contract was deployed in: the first block where it has code, searching up to

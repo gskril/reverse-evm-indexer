@@ -5,7 +5,7 @@ import { getAddress } from 'viem'
 import { describe, expect, it } from 'vitest'
 
 import { type Entry, createReverseIndexer, memoryStorage } from '../src'
-import { MockChain, timestampOf, transferEvent } from './mock-chain'
+import { MockChain, transferEvent } from './mock-chain'
 
 const TOKEN = getAddress('0x1111111111111111111111111111111111111111')
 const ALICE = getAddress('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
@@ -74,7 +74,7 @@ describe('versions', () => {
     expect(r1.status).toBe('done')
     expect(r2.status).toBe('done')
     expect(r2.complete).toBe(true)
-    expect((await v1.read()).status).toBe('idle') // deleted by v2's completion
+    expect((await v1.read()).status).toBe('idle') // deleted when v2 started
 
     const again = await v1.run()
     expect(again.status).toBe('error')
@@ -82,21 +82,13 @@ describe('versions', () => {
     expect(blocks((await v2.read()).entries)).toEqual(ALL)
   })
 
-  it("a stopWhen match in the tip doesn't count as complete or delete older versions", async () => {
+  it("a stopWhen match in the tip doesn't count as complete", async () => {
     const c = chain()
     c.addTransfer(29_995n, TOKEN, BOB, ALICE, 1n)
-    const dbName = freshDb()
-    await indexer(c, { dbName, version: 1 }).run()
-    const v2 = indexer(c, {
-      dbName,
-      version: 2,
-      stopWhen: (e: Entry<unknown>) => e.blockNumber === 29_995n,
-    })
-    const r = await v2.run()
+    const r = await indexer(c, { stopWhen: (e: Entry<unknown>) => e.blockNumber === 29_995n }).run()
     expect(r.status).toBe('done')
     expect(r.complete).toBe(false)
     expect(blocks(r.entries)).toEqual([29_995n])
-    expect((await indexer(c, { dbName, version: 1 }).read()).entries).toHaveLength(4)
   })
 })
 
@@ -129,20 +121,6 @@ describe('the tip window', () => {
 })
 
 describe('floors', () => {
-  it("doesn't store a floor resolved from a time that hasn't come yet", async () => {
-    const c = chain()
-    const future = timestampOf(30_500n)
-    const ix = indexer(c, { floor: { timestamp: future } })
-    const first = await ix.run()
-    expect(first.entries).toEqual([])
-    c.head = 31_000n
-    c.addTransfer(30_200n, TOKEN, BOB, ALICE, 1n)
-    c.addTransfer(30_700n, TOKEN, BOB, ALICE, 1n)
-    const later = await ix.run()
-    expect(later.floor).toBe(30_500n)
-    expect(blocks(later.entries)).toEqual([30_700n])
-  })
-
   it('applies a floor above the finalized head to forward scans and the tip', async () => {
     const c = chain()
     const ix = indexer(c, { floor: 30_500n })
@@ -242,19 +220,6 @@ describe('second review', () => {
     expect(lowered.complete).toBe(true)
   })
 
-  it('a floor that resolves into the tip window filters the tip and keeps the scan incomplete', async () => {
-    const c = chain()
-    c.addTransfer(29_993n, TOKEN, BOB, ALICE, 1n)
-    c.addTransfer(29_997n, TOKEN, BOB, ALICE, 1n)
-    const dbName = freshDb()
-    await indexer(c, { dbName, version: 1 }).run()
-    const v2 = indexer(c, { dbName, version: 2, floor: { timestamp: timestampOf(29_995n) } })
-    const r = await v2.run()
-    expect(blocks(r.entries)).toEqual([29_997n])
-    expect(r.complete).toBe(false)
-    expect((await indexer(c, { dbName, version: 1 }).read()).status).toBe('saved')
-  })
-
   it("independent stores don't share a lock or results", async () => {
     const a = chain()
     const b = chain()
@@ -323,20 +288,6 @@ describe('third review', () => {
     expect(new Set(keys).size).toBe(keys.length)
   })
 
-  it('a pending floor is kept on read and blocks completion even after a stop', async () => {
-    const c = chain()
-    const dbName = freshDb()
-    const stopWhen = (e: Entry<unknown>) => e.blockNumber === 1_500n
-    await indexer(c, { dbName, version: 1 }).run()
-    await indexer(c, { dbName, version: 2, stopWhen }).run()
-    const pending = indexer(c, { dbName, version: 2, stopWhen, floor: { timestamp: timestampOf(40_000n) } })
-    const r = await pending.run()
-    expect(r.complete).toBe(false)
-    expect(r.entries).toEqual([])
-    const saved = await pending.read()
-    expect(saved.entries).toEqual([])
-    expect(saved.complete).toBe(false)
-  })
 })
 
 describe('fourth review', () => {
@@ -350,20 +301,6 @@ describe('fourth review', () => {
     expect(r.finalizedHead).toBe(29_990n)
   })
 
-  it("a lagging RPC doesn't lower a pending floor", async () => {
-    const c = chain()
-    c.addTransfer(29_950n, TOKEN, BOB, ALICE, 1n)
-    const dbName = freshDb()
-    const floor = { timestamp: timestampOf(30_001n) }
-    await indexer(c, { dbName }).run()
-    const pending = await indexer(c, { dbName, floor }).run()
-    expect(pending.floor).toBe(30_001n)
-    const behind = chain(29_900n)
-    const lagging = await indexer(c, { dbName, floor, client: behind.client('mock://behind') }).run()
-    expect(lagging.floor).toBe(30_001n)
-    expect(lagging.entries).toEqual([])
-    expect((await indexer(c, { dbName, floor }).read()).entries).toEqual([])
-  })
 })
 
 describe('fifth review', () => {
@@ -376,5 +313,37 @@ describe('fifth review', () => {
     const r = await indexer(c, { retries: 2 }).run()
     expect(r.status).toBe('done')
     expect(r.finalizedHead).toBe(29_990n)
+  })
+})
+
+describe('sixth review', () => {
+  it('without locks, a reset during a first run is not undone by its first commit', async () => {
+    const c = chain()
+    c.delayMs = 5
+    const storage = memoryStorage()
+    const ix = indexer(c, { storage, locks: null })
+    const running = ix.run()
+    await new Promise((r) => setTimeout(r, 2))
+    await ix.reset()
+    const r = await running
+    expect(r.status).toBe('error')
+    expect((await ix.read()).entries).toEqual([])
+    // A run after the reset starts over
+    expect(blocks((await ix.run()).entries)).toEqual(ALL)
+  })
+
+  it('counts a log the RPC returns twice once', async () => {
+    const c = chain()
+    c.addTransfer(25_000n, TOKEN, BOB, ALICE, 7n)
+    const dup = c.logs.at(-1)!
+    c.logs.push({ ...dup })
+    const progress: number[] = []
+    const r = await indexer(c, { storage: memoryStorage() }).run({
+      onProgress: (s) => progress.push(s.entries.length),
+    })
+    const keys = r.entries.map((e) => `${e.blockNumber}:${e.logIndex}`)
+    expect(new Set(keys).size).toBe(keys.length)
+    expect(r.entries).toHaveLength(5)
+    expect(Math.max(...progress)).toBe(5)
   })
 })

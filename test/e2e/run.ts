@@ -14,7 +14,7 @@ import { type Browser, type Page, chromium } from 'playwright-core'
 import { type Address, getAddress } from 'viem'
 import { createServer as createViteServer } from 'vite'
 
-import { MockChain, timestampOf } from '../mock-chain'
+import { MockChain } from '../mock-chain'
 
 const TOKEN = getAddress('0x1111111111111111111111111111111111111111')
 const ALICE = getAddress('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
@@ -83,12 +83,9 @@ function chromiumPath() {
   return undefined
 }
 
-const since = new Date(Number(timestampOf(FLOOR)) * 1000).toISOString().slice(0, 10)
-// The date input has day precision: the floor is the first block of that day
-const floorDay = BigInt(Math.floor(new Date(since).getTime() / 1000))
 
 const url = (p: Record<string, string>) => `${appUrl}?${new URLSearchParams(p)}`
-const mockParams = { rpcUrl, token: TOKEN, recipient: ALICE, since }
+const mockParams = { rpcUrl, token: TOKEN, recipient: ALICE, fromBlock: String(FLOOR) }
 
 const status = (page: Page) => page.evaluate(() => document.body.dataset.status)
 const waitStatus = (page: Page, s: string[], timeout = 60_000) =>
@@ -100,7 +97,7 @@ try {
   const executablePath = chromiumPath()
   browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}) })
   const context = await browser.newContext()
-  const expectedBlocks = TRANSFER_BLOCKS.filter((b) => timestampOf(b) >= floorDay)
+  const expectedBlocks = TRANSFER_BLOCKS.filter((b) => b >= FLOOR)
 
   console.log('two tabs start at once')
   const a = await context.newPage()
@@ -117,8 +114,10 @@ try {
   assert(listA.length === expectedBlocks.length, `found ${expectedBlocks.length} transfers`)
   assert(listA[0]!.includes(`block ${expectedBlocks.at(-1)}`), 'newest first, including the tip window')
   assert(JSON.stringify(await items(b)) === JSON.stringify(listA), 'both tabs show the same result')
-  const keys = chain.ranges.map(([x, y]) => `${x}-${y}`)
-  assert(new Set(keys).size === keys.length, `no range fetched twice (${keys.length} eth_getLogs)`)
+  // The follower runs once the lock frees: a quick refresh that re-reads only the tip window
+  const saved = chain.ranges.filter(([, y]) => y <= chain.finalized!)
+  const keys = saved.map(([x, y]) => `${x}-${y}`)
+  assert(new Set(keys).size === keys.length, `no saved range fetched twice (${chain.ranges.length} eth_getLogs)`)
   assert(chain.ranges.some(([x, y]) => y - x + 1n === 5_000n), "shrank to the RPC's 5,000-block hint")
 
   console.log('reload')
@@ -153,14 +152,19 @@ try {
   await c.close()
 
   if (process.argv.includes('--real')) {
-    console.log('real RPC: WETH into the Uniswap v3 USDC/WETH pool, since yesterday (MEV Blocker)')
+    console.log('real RPC: WETH into the Uniswap v3 USDC/WETH pool, the last day (MEV Blocker)')
     const page = await context.newPage()
     page.on('pageerror', (e) => console.error('page error:', e))
     const real = {
       rpcUrl: 'https://rpc.mevblocker.io',
       token: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2' as Address,
       recipient: '0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640' as Address, // Uniswap v3 USDC/WETH 0.05%
-      since: new Date(Date.now() - 1 * 86_400_000).toISOString().slice(0, 10),
+      // Explicit: the mock run left its start block in this context's localStorage
+      fromBlock: String(BigInt(await (await fetch('https://rpc.mevblocker.io', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }),
+      })).json().then((j: { result: string }) => j.result)) - 7_200n),
       autostart: '1',
     }
     const t0 = Date.now()
@@ -168,7 +172,7 @@ try {
     await waitStatus(page, ['done', 'error'], 300_000)
     const text = await page.textContent('#status')
     assert((await status(page)) === 'done', `real scan finished in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${text}`)
-    console.log(`    ${(await items(page)).length} transfers`)
+    console.log(`    ${await page.textContent('#count')} transfers`)
     for (const line of (await items(page)).slice(0, 3)) console.log(`    ${line}`)
   }
   console.log('\nall e2e checks passed')

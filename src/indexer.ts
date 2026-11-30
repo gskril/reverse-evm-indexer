@@ -7,11 +7,11 @@
 //      saving each chunk, so the newest entries show first and a scan can stop anywhere.
 //
 // Only one scan of an id (any version) runs per origin at a time (Web Locks); other callers
-// follow it over a BroadcastChannel and take over if it stops.
+// follow it over a BroadcastChannel, then run once the lock frees (a quick refresh if it
+// finished, a takeover if it stopped).
 import type { AbiEvent, Address, Client, GetLogsParameters, GetLogsReturnType, Hex } from 'viem'
 import { getBlock, getBlockNumber, getLogs } from 'viem/actions'
 
-import { findBlockByTimestamp, findDeploymentBlock } from './blocks'
 import {
   type ErrorInfo,
   classifyLogError,
@@ -30,21 +30,6 @@ import {
   isNewerScan,
   namespace,
 } from './storage'
-
-/** Where the backward scan stops. */
-export type Floor =
-  | bigint
-  | number
-  /** The first block at or after this time (seconds, or a Date). Resolved once, then stored. */
-  | { readonly timestamp: bigint | number | Date }
-  /** The block this contract was deployed in. Needs an RPC that serves old state. Resolved once. */
-  | { readonly deployment: Address }
-  /** Anything else. Resolved once per version: bump `version` to resolve it again. */
-  | ((ctx: {
-      readonly client: Client
-      readonly finalized: bigint
-      readonly latest: bigint
-    }) => Promise<bigint>)
 
 export type IndexedLog<TEvent extends AbiEvent | undefined> = GetLogsReturnType<TEvent>[number]
 
@@ -91,8 +76,8 @@ export interface ReverseIndexerOptions<TEvent extends AbiEvent | undefined, T> {
   readonly id: string
   /**
    * A positive integer. Bump it when stored entries would come out differently: a new `map`,
-   * filter or event. A higher version re-indexes from scratch; once it completes, lower
-   * versions are deleted, and a tab still running a lower version stops with an error.
+   * filter or event. A higher version deletes the lower ones and re-indexes from scratch; a tab
+   * still running a lower version stops with an error.
    */
   readonly version?: number
   /** The RPC. Can also be given (or changed) per run. */
@@ -101,7 +86,11 @@ export interface ReverseIndexerOptions<TEvent extends AbiEvent | undefined, T> {
   readonly event?: TEvent
   readonly args?: GetLogsParameters<TEvent>['args']
   readonly strict?: boolean
-  readonly floor: Floor
+  /**
+   * The lowest block scanned. For a contract's deployment block, see `findDeploymentBlock`.
+   * Changing it is fine: a lower floor scans further, a higher one hides what's below it.
+   */
+  readonly floor: bigint | number
   /**
    * Turns a log into what's stored; `undefined` skips it. The result must survive
    * `structuredClone` (bigints are fine, functions and class instances aren't). Defaults to
@@ -125,7 +114,7 @@ export interface ReverseIndexerOptions<TEvent extends AbiEvent | undefined, T> {
   readonly initialChunkSize?: bigint
   /** Attempts for a call that fails with a temporary error, about a minute in all. Default 8. */
   readonly retries?: number
-  /** Where scans are kept. Default: `indexedDBStorage({ name: dbName })`. */
+  /** For tests: `memoryStorage()`. Default: IndexedDB. */
   readonly storage?: ScanStorage
   /** IndexedDB database name for the default storage. Default `reverse-evm-indexer`. */
   readonly dbName?: string
@@ -189,12 +178,13 @@ const fromStored = <T>(e: StoredEntry): Entry<T> => ({
   value: e.value as T,
 })
 
+const keyOf = <T>(e: Entry<T>) => `${e.blockNumber}:${e.logIndex}`
+
 /** `found` merged into `list`, newest first, one entry per log (a re-fetched block replaces). */
 function merge<T>(list: readonly Entry<T>[], found: readonly Entry<T>[]): Entry<T>[] {
   if (found.length === 0) return list as Entry<T>[]
-  const key = (e: Entry<T>) => `${e.blockNumber}:${e.logIndex}`
-  const fresh = new Set(found.map(key))
-  return [...found, ...list.filter((e) => !fresh.has(key(e)))].sort(byNewest)
+  const fresh = new Set(found.map(keyOf))
+  return [...found, ...list.filter((e) => !fresh.has(keyOf(e)))].sort(byNewest)
 }
 
 const byNewest = <T>(a: Entry<T>, b: Entry<T>) =>
@@ -203,14 +193,6 @@ const byNewest = <T>(a: Entry<T>, b: Entry<T>) =>
     : a.blockNumber < b.blockNumber
       ? 1
       : -1
-
-function floorSource(floor: Floor): string {
-  if (typeof floor === 'bigint' || typeof floor === 'number') return `n:${floor}`
-  if (typeof floor === 'function') return 'f'
-  if ('deployment' in floor) return `d:${floor.deployment.toLowerCase()}`
-  const t = floor.timestamp
-  return `t:${t instanceof Date ? Math.floor(t.getTime() / 1000) : t}`
-}
 
 /**
  * An RPC saying it doesn't know the `finalized` tag, as opposed to one failing for a moment.
@@ -292,12 +274,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     try {
       const locks = this.locks
       if (!locks) return await lead()
-      const started = Date.now()
       const led = await locks.request(this.lockName, { ifAvailable: true }, async (lock) =>
         lock ? { result: await lead() } : undefined,
       )
       if (led) return led.result
-      return await this.follow(locks, channel, signal, onProgress, lead, started)
+      return await this.follow(locks, channel, signal, onProgress, lead)
     } finally {
       channel?.close()
     }
@@ -310,8 +291,27 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       await this.storage.deleteNamespaces(cps.map((c) => c.ns))
     }
     const locks = this.locks
-    if (!locks) return wipe()
-    await locks.request(this.lockName, signal ? { signal } : {}, wipe)
+    if (locks) return void (await locks.request(this.lockName, signal ? { signal } : {}, wipe))
+    // Without locks a scan may be running. Leave an empty checkpoint: its next commit expects
+    // the checkpoint it last saw (or none), finds this one instead, and stops.
+    for (let attempt = 1; ; attempt++) {
+      signal?.throwIfAborted()
+      await wipe()
+      const marker: StoredCheckpoint = {
+        ns: this.ns,
+        id: this.opts.id,
+        format: FORMAT,
+        version: this.version,
+        rpcKey: '',
+        chunkSize: '1',
+        updatedAt: Date.now(),
+      }
+      try {
+        return await this.storage.commit(marker, [], undefined)
+      } catch (e) {
+        if (!(e instanceof ConflictError) || attempt >= 5) throw e
+      }
+    }
   }
 
   private follow(
@@ -320,7 +320,6 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     signal: AbortSignal | undefined,
     onProgress: RunOptions<T>['onProgress'],
     lead: () => Promise<Snapshot<T>>,
-    started: number,
   ): Promise<Snapshot<T>> {
     return new Promise<Snapshot<T>>((resolve, reject) => {
       const waiting = new AbortController()
@@ -362,11 +361,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
 
       locks
         .request(this.lockName, { signal: waiting.signal }, async () => {
-          if (settled) return
-          // The lock can free up just before the leader's last message lands. If the leader
-          // recorded a finish, give that message a moment rather than scanning again.
-          const cp = await this.storage.getCheckpoint(this.ns).catch(() => undefined)
-          if (cp?.lastRun && cp.lastRun.at >= started) await sleep(100)
+          // The leader's last message can land after the lock frees. Then this run is a quick
+          // refresh (what the leader saved isn't fetched again), not a duplicate scan.
           if (settled) return
           if (channel) channel.onmessage = null
           finish(await lead())
@@ -387,10 +383,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const floor = extra.floor ?? big(cp?.floor)
     const head = big(cp?.finalizedHead)
     const down = big(cp?.scannedDownTo)
-    // A pending floor (above the finalized block) overrides both ways of being complete
-    const complete =
-      !cp?.floorPending &&
-      (!!cp?.stopped || (floor !== undefined && down !== undefined && down <= floor))
+    const complete = !!cp?.stopped || (floor !== undefined && down !== undefined && down <= floor)
     let progress = 0
     if (complete) progress = 1
     else if (head !== undefined && down !== undefined && floor !== undefined && head >= floor) {
@@ -473,6 +466,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         throw new ScanError(
           'A newer version of this scan has replaced this one. Reload the page to use it.',
         )
+      // One generation per id: lower versions are deleted now, not kept until this one completes
+      const older = all.filter((c) => c.ns !== ns)
+      if (older.length) await storage.deleteNamespaces(older.map((c) => c.ns))
       const loaded = all.find((c) => c.ns === ns)
       if (loaded) {
         expected = loaded.updatedAt
@@ -540,11 +536,16 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           } as never) as Promise<IndexedLog<TEvent>[]>,
       )
       const out: Entry<T>[] = []
+      const seen = new Set<string>()
       for (const log of logs) {
         const l = log as IndexedLog<TEvent> & { blockTimestamp?: bigint | null }
         if (l.blockNumber == null || l.logIndex == null || !l.transactionHash) continue
         // Some RPCs return logs outside the range asked for; they're not ours to store
         if (l.blockNumber < fromBlock || l.blockNumber > toBlock) continue
+        // Or the same log twice
+        const key = `${l.blockNumber}:${l.logIndex}`
+        if (seen.has(key)) continue
+        seen.add(key)
         const value = o.map ? await o.map(log) : (log as unknown as T)
         if (value === undefined) continue
         const timestamp =
@@ -640,40 +641,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       const depth = o.fallbackDepth ?? 96n
       const finalized = finalizedBlock?.number ?? (head > depth ? head - depth : 0n)
 
-      // The floor, resolved once per source, against the latest block. One above the finalized
-      // block (a future time, a contract deployed in the tip window) is stored as pending: it
-      // filters entries, it's resolved again next run, and until it settles the scan isn't
-      // complete.
-      const source = floorSource(o.floor)
-      if (
-        cp.floor !== undefined &&
-        cp.floorSource === source &&
-        // A pending floor is resolved again, once the RPC has reached it (a lagging RPC would
-        // resolve it lower and expose entries it hides)
-        (!cp.floorPending || head < BigInt(cp.floor))
-      )
-        floor = BigInt(cp.floor)
-      else {
-        const f = o.floor
-        const fixed = typeof f === 'bigint' || typeof f === 'number'
-        floor = fixed
-          ? BigInt(f)
-          : await retry(() =>
-              typeof f === 'function'
-                ? f({ client, finalized, latest: head })
-                : 'deployment' in f
-                  ? findDeploymentBlock(client, f.deployment, { latest: head })
-                  : findBlockByTimestamp(client, f.timestamp, { latest: head }),
-            )
-        if (floor < 0n) floor = 0n
-        const { floorPending: _p, ...rest } = cp
-        cp = {
-          ...rest,
-          floor: floor.toString(),
-          floorSource: source,
-          ...(!fixed && floor > finalized ? { floorPending: true } : {}),
-        }
-      }
+      floor = BigInt(o.floor)
+      if (floor < 0n) floor = 0n
+      if (cp.floor !== floor.toString()) cp = { ...cp, floor: floor.toString() }
       const lowest = floor
 
       // A first scan starts at the finalized block with nothing scanned yet. When everything
@@ -734,17 +704,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           return stopped
         })
 
-      await commit({ ...cp, lastRun: { status: 'done', at: Date.now() } }, [])
-      const result = snap('done')
-      // A complete scan replaces lower versions of it. Only a stored completion counts: a match
-      // in the tip window could still be reorged away.
-      if (result.complete) {
-        const others = (await storage.listCheckpoints(o.id)).filter(
-          (c) => c.ns !== ns && !isNewerScan(c, cp),
-        )
-        await storage.deleteNamespaces(others.map((c) => c.ns))
-      }
-      return result
+      // Saves what this run learned (the chunk size, the floor) even if nothing else changed
+      await commit(cp, [])
+      return snap('done')
     } catch (e) {
       if (signal?.aborted || isAbort(e)) return snap('aborted')
       const error =
@@ -753,11 +715,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           : e instanceof ConflictError
             ? 'This scan was changed or deleted elsewhere (another tab, or a reset), so this run stopped.'
             : `Your RPC failed: ${shortMessage(e)}`
-      // Keep what was learned (chunk size, floor) for next time, and how this run ended
-      if (!(e instanceof ConflictError))
-        await commit({ ...cp, lastRun: { status: 'error', error, at: Date.now() } }, []).catch(
-          () => {},
-        )
+      // Keep what was learned (chunk size, floor) for next time
+      if (!(e instanceof ConflictError)) await commit(cp, []).catch(() => {})
       return snap('error', error)
     }
   }

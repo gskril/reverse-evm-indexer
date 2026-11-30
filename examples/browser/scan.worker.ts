@@ -11,8 +11,8 @@ export interface Params {
   rpcUrl: string
   token: string
   recipient: string
-  /** ISO date: nothing older is scanned. */
-  since: string
+  /** Nothing older is scanned. */
+  fromBlock: string
 }
 
 export type ToWorker =
@@ -42,7 +42,7 @@ function indexerFor(p: Params) {
     address: token,
     event: transfer,
     args: { to: recipient },
-    floor: { timestamp: new Date(p.since) },
+    floor: BigInt(p.fromBlock),
     timestamps: true,
     map: (log) => ({ from: log.args.from!, value: log.args.value! }),
   })

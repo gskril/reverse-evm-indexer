@@ -5,7 +5,7 @@
 //   entries      { ns, block, logIndex, ... }       key: [ns, block, logIndex]
 //
 // `ns` is the scan's id plus its version and the library's storage format, so a version bump
-// starts a new namespace. Old namespaces are deleted once a newer one completes a scan.
+// starts a new namespace, and the old ones are deleted when it starts.
 import type { Hex } from 'viem'
 
 /**
@@ -24,19 +24,13 @@ export interface StoredCheckpoint {
   /** The working chunk size only holds for the RPC it was learned from. */
   readonly rpcKey: string
   readonly chunkSize: string
-  /** The floor as resolved (from a timestamp or a deployment, say), so it's resolved once. */
+  /** The floor the stored range was scanned against. */
   readonly floor?: string
-  /** What the floor was resolved from, so a changed `floor` option is resolved again. */
-  readonly floorSource?: string
-  /** The floor resolved above the finalized block: resolved again next run. */
-  readonly floorPending?: boolean
   /** Every block from scannedDownTo to finalizedHead is stored. */
   readonly finalizedHead?: string
   readonly scannedDownTo?: string
   /** `stopWhen` matched a stored entry: nothing older is needed. */
   readonly stopped?: boolean
-  /** How the last run that held the lock ended. */
-  readonly lastRun?: { readonly status: 'done' | 'error'; readonly error?: string; readonly at: number }
   /** Increases with every write; commits compare it to catch a concurrent writer. */
   readonly updatedAt: number
 }
@@ -57,10 +51,7 @@ export class ConflictError extends Error {
   override name = 'ConflictError'
 }
 
-/**
- * Where scans are kept. Implement it to put scans in your own store; `memoryStorage` is a
- * reference implementation.
- */
+/** Where scans are kept: IndexedDB, or `memoryStorage` in tests. Internal. */
 export interface ScanStorage {
   /**
    * Identifies the underlying store across tabs and workers. Scans with the same id coordinate
