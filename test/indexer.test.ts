@@ -106,7 +106,7 @@ describe('scan', () => {
     // Another RPC: starts over
     c.head = 40_000n
     c.ranges = []
-    await indexer(c, { ...opts, rpcUrl: 'https://other' }).run()
+    await indexer(c, { ...opts, client: c.client('https://other') }).run()
     expect(c.ranges[0]).toEqual([34_991n, 39_990n])
   })
 
@@ -254,8 +254,7 @@ describe('versions', () => {
     expect((await v2.read()).status).toBe('idle')
 
     // Interrupted: v1 is kept until v2 is complete
-    // (the first eth_getLogs is the tip window, whose failure is skipped)
-    c.fail('eth_getLogs', ...Array(2).fill({ code: -32601, message: 'method not found' }))
+    c.fail('eth_getLogs', { code: -32601, message: 'method not found' })
     const partial = await v2.run()
     expect(partial.status).toBe('error')
     expect((await v1.read()).entries).toHaveLength(4)

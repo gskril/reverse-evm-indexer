@@ -9,6 +9,14 @@ export {
   type ScanStatus,
   type Snapshot,
 } from './indexer'
+export {
+  ConflictError,
+  indexedDBStorage,
+  memoryStorage,
+  type ScanStorage,
+  type StoredCheckpoint,
+  type StoredEntry,
+} from './storage'
 export { findBlockByTimestamp, findDeploymentBlock } from './blocks'
 export {
   classifyLogError,

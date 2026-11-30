@@ -3,7 +3,10 @@
 import type { Address, Client } from 'viem'
 import { getBlock, getBlockNumber, getCode } from 'viem/actions'
 
-/** The first block whose timestamp is at or after `timestamp` (seconds, or a Date). */
+/**
+ * The first block whose timestamp is at or after `timestamp` (seconds, or a Date), searching up
+ * to `latest`. A time after `latest` gives `latest + 1`.
+ */
 export async function findBlockByTimestamp(
   client: Client,
   timestamp: bigint | number | Date,
@@ -13,7 +16,7 @@ export async function findBlockByTimestamp(
     timestamp instanceof Date ? BigInt(Math.floor(timestamp.getTime() / 1000)) : BigInt(timestamp)
   const latest = opts.latest ?? (await getBlockNumber(client, { cacheTime: 0 }))
   const time = async (n: bigint) => (await getBlock(client, { blockNumber: n })).timestamp
-  if ((await time(latest)) < target) return latest
+  if ((await time(latest)) < target) return latest + 1n
   let lo = 0n
   let hi = latest
   while (lo < hi) {
@@ -25,8 +28,9 @@ export async function findBlockByTimestamp(
 }
 
 /**
- * The block a contract was deployed in: the first block where it has code. This reads old
- * state, so it needs an RPC that serves it (an archive node); most RPCs that serve old logs do.
+ * The block a contract was deployed in: the first block where it has code, searching up to
+ * `latest`. No code at `latest` gives `latest + 1` (deployed later, or not a contract). This
+ * reads old state, so it needs an RPC that serves it (an archive node).
  */
 export async function findDeploymentBlock(
   client: Client,
@@ -38,7 +42,7 @@ export async function findDeploymentBlock(
     const code = await getCode(client, { address, blockNumber: n })
     return code !== undefined && code !== '0x'
   }
-  if (!(await hasCode(latest))) throw new Error(`No contract at ${address}`)
+  if (!(await hasCode(latest))) return latest + 1n
   let lo = 0n
   let hi = latest
   while (lo < hi) {

@@ -10,6 +10,7 @@ Index EVM logs in the browser, newest first, using only an RPC URL the user prov
 - **Works with any RPC.** Range errors shrink the chunk tenfold (1M, 100k, 10k…), or straight to the limit the RPC names in its error message. Temporary errors are retried for about a minute. Refusals (pruned node, no archive access) end the run with a readable message.
 - **One scan per origin.** A Web Lock lets one tab or worker scan an id. Others follow its progress over a BroadcastChannel and take over if it stops.
 - **Versioned.** If you bump `version`, the scan re-indexes from scratch, and the old version's data is deleted once the new scan completes.
+- **Pluggable storage.** IndexedDB by default. Implement `ScanStorage` to keep scans in your own store.
 
 Its only dependency is `viem` (a peer dependency).
 
@@ -29,7 +30,7 @@ import { createPublicClient, http, parseAbiItem } from 'viem'
 
 const indexer = createReverseIndexer({
   id: `my-app:registrations:${chainId}`,  // names the stored scan; include the chain id
-  version: 1,                             // bump when `map` or the filter changes
+  version: 1,                             // a positive integer; bump when `map` or the filter changes
   client: createPublicClient({ transport: http(userRpcUrl, { retryCount: 0 }) }),
   address: registrar,
   event: parseAbiItem('event NameRegistered(string label, bytes32 indexed labelhash, address indexed owner, uint256 expires)'),
@@ -44,6 +45,7 @@ const saved = await indexer.read()
 
 // Scan (or follow another tab's scan). Never rejects for RPC errors: check `status`.
 const result = await indexer.run({
+  client,                                 // optional: overrides the indexer's client for this run
   signal: controller.signal,
   onProgress: (snapshot) => render(snapshot),
 })
@@ -54,17 +56,18 @@ const result = await indexer.run({
 | Option | |
 |---|---|
 | `id` | Names the scan in storage, e.g. `app:thing:<chainId>:<address>`. |
-| `version` | Default `1`. Bump it whenever stored entries would come out differently (new `map`, filter or event). |
-| `client` | Any viem `Client`. Use `retryCount: 0`: the indexer does its own retries. |
+| `version` | A positive integer, default `1`. Bump it whenever stored entries would come out differently (new `map`, filter or event). |
+| `client` | Any viem `Client`. Use `retryCount: 0`: the indexer does its own retries. Optional if you pass one to each `run()`. The learned chunk size is keyed by the transport's URL. |
 | `address`, `event`, `args`, `strict` | Passed to `eth_getLogs`, as in viem's `getLogs`. Leave out `event` to get every log from `address`. |
-| `floor` | Where the backward scan stops. A block number, `{ timestamp }` (seconds or a `Date`), `{ deployment: address }`, or `({ client, latest }) => Promise<bigint>`. Non-numeric floors are resolved once and stored. Lowering a numeric floor later continues the scan down to the new floor. |
+| `floor` | The lowest block scanned. A block number, `{ timestamp }` (seconds or a `Date`), `{ deployment: address }`, or `({ client, finalized }) => Promise<bigint>`. Non-numeric floors are resolved once and stored, unless they resolve above the finalized block (a future time, or a contract deployed in the tip window). In that case they're resolved again next run. The floor also limits forward scans and the tip window. Lowering it later continues the scan down to the new floor. Raising it hides stored entries below it. |
 | `map` | Turns a log into the stored value; return `undefined` to skip the log. The value must survive `structuredClone` (bigints are fine). Defaults to the log itself. |
-| `stopWhen` | `(entry) => boolean`. Ends the backward scan early, e.g. at the event that created the contract you're watching. |
+| `stopWhen` | `(entry) => boolean`. Means nothing older than the matching entry is needed, e.g. the event that created the contract you're watching. A match in a saved range ends the scan for good (`complete: true`). A match in the unsaved tip window only skips this run's backward scan. |
 | `timestamps` | Read block timestamps for logs that don't include them (one header request per block). |
 | `initialChunkSize` | Default `1_000_000n`. |
-| `fallbackDepth` | Default `96n`. How far behind the tip to treat as final when the RPC doesn't support the `finalized` tag. |
+| `fallbackDepth` | Default `96n`. How far behind the tip to treat as final, used only when the RPC rejects the `finalized` tag (a failed request is retried instead). This is an assumption, not a guarantee: on chains without real finality, pick a depth you trust. |
 | `retries` | Default `8` attempts for temporary errors (1 s, 2 s, 4 s, then 8 s apart). |
-| `dbName`, `indexedDB`, `locks` | Default to `reverse-evm-indexer`, `globalThis.indexedDB` and `navigator.locks`. Pass `locks: null` to turn off cross-tab exclusion. |
+| `storage` | Default `indexedDBStorage({ name: dbName })`. See [Storage and versions](#storage-and-versions). |
+| `dbName`, `locks` | Default to `reverse-evm-indexer` and `navigator.locks`. Pass `locks: null` to turn off cross-tab exclusion. |
 
 ### Snapshots
 
@@ -76,7 +79,7 @@ const result = await indexer.run({
   error?: string,               // readable, e.g. "Your RPC doesn't serve historical logs: …"
   entries: Entry<T>[],          // newest first, including the unsaved tip window
   floor?, latestBlock?, finalizedHead?, scannedDownTo?: bigint,
-  complete: boolean,            // reached the floor, or stopWhen matched
+  complete: boolean,            // the saved scan reached the floor, or stopWhen matched a saved entry
   progress: number,             // 0–1 of the blocks from the floor to the finalized head
 }
 // Entry<T> = { blockNumber, logIndex, transactionHash, blockHash?, timestamp?, value: T }
@@ -84,7 +87,7 @@ const result = await indexer.run({
 
 ### Helpers
 
-`findBlockByTimestamp(client, date)`, `findDeploymentBlock(client, address)`, `classifyLogError`, `errorInfo`, `rangeHint` and `shortMessage` are exported too.
+`findBlockByTimestamp(client, date)`, `findDeploymentBlock(client, address)`, `indexedDBStorage`, `memoryStorage`, `classifyLogError`, `errorInfo`, `rangeHint` and `shortMessage` are exported too.
 
 ## Where to run it
 
@@ -99,14 +102,14 @@ const result = await indexer.run({
 
 How duplicate scans are prevented:
 
-- `run()` asks for the Web Lock `reverse-evm-indexer:<dbName>:<id+version>` with `ifAvailable`. Whoever gets it scans.
+- `run()` asks for the Web Lock `reverse-evm-indexer:<dbName>:<id>` with `ifAvailable`. Whoever gets it scans. The lock covers every version of an id, so an old tab and a freshly deployed one never write at the same time.
 - Everyone else becomes a follower:
   - It shows the saved scan right away.
   - It relays the leader's snapshots (status `following`) from a BroadcastChannel.
   - It queues for the lock. When the leader finishes, the follower resolves with the leader's result. If the leader's tab closes or its run is aborted, the lock frees up and the follower carries on from the last saved chunk.
 - React StrictMode's double effects, two tabs, or a tab plus a worker all end up with one scan.
-- Each run records how it ended, so a follower never repeats a scan that just finished.
-- Browsers without Web Locks (Safari before 15.4) just scan. Chunk writes are idempotent, so the cost is duplicated requests, not corrupted data.
+- Each run records how it ended, so a follower doesn't normally repeat a scan that just finished. If the leader's last message is lost, the follower runs once more: it fetches only the tip and any newly finalized blocks.
+- Browsers without Web Locks (Safari before 15.4) just scan. Every commit checks that the stored checkpoint is the one the scan last saw, so if two scans of one id run at once, the second one stops with an error instead of overwriting the first.
 
 Typical wiring (see the example):
 
@@ -128,11 +131,20 @@ Snapshots are structured-cloneable, so they can be posted straight from the work
   - a `checkpoints` store, keyed by namespace;
   - an `entries` store, keyed by `[namespace, block, logIndex]`.
 - The namespace is `id + version + the library's storage format`.
-- **Your `version` changes:** the new namespace starts empty and scans from scratch. The old version's data stays until the new scan completes, then both its checkpoint and its entries are deleted in one transaction. Only one complete copy is ever kept.
+- **Your `version` changes:** the new namespace starts empty and scans from scratch. The old version's data stays until the new scan completes, then both its checkpoint and its entries are deleted in one transaction. Only one complete copy is ever kept. A tab still running the old version afterwards gets an error ("A newer version of this scan has replaced this one") instead of writing.
 - **The library's storage format changes:** it does the same thing.
 - **The database layout itself changes:** opening the database drops every store and recreates it.
 - `reset()` deletes every version of an id. It waits for a running scan to finish.
 - The learned chunk size is stored per RPC, keyed by a hash of the URL rather than the URL itself, since URLs often contain API keys.
+
+### Your own storage
+
+Pass `storage` to keep scans somewhere else, e.g. behind an app's own IndexedDB layer. A `ScanStorage` has five methods: `getCheckpoint`, `listCheckpoints`, `getEntries`, `commit` and `deleteNamespaces`. Two rules matter:
+
+- `commit(checkpoint, entries, expected)` must write the entries and the checkpoint in one transaction.
+- It must reject with `ConflictError` if the stored checkpoint's `updatedAt` isn't `expected`.
+
+`memoryStorage()` in `src/storage.ts` is a short reference implementation. Entry values are whatever `map` returns, so an adapter can validate them on read.
 
 ## Example
 
