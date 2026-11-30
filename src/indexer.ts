@@ -452,11 +452,16 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const commit = async (next: StoredCheckpoint, entries: readonly Entry<T>[]) => {
       signal?.throwIfAborted()
       const stamped = { ...next, updatedAt: Math.max(Date.now(), cp.updatedAt + 1) }
-      await storage.commit(
-        stamped,
-        entries.map((e) => toStored(ns, e)),
-        expected,
-      )
+      try {
+        await storage.commit(
+          stamped,
+          entries.map((e) => toStored(ns, e)),
+          expected,
+        )
+      } catch (e) {
+        if (e instanceof ConflictError || signal?.aborted) throw e
+        throw new ScanError(`Couldn't save the scan: ${shortMessage(e)}`)
+      }
       cp = stamped
       expected = stamped.updatedAt
     }
@@ -482,8 +487,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       }
       if (cp.rpcKey !== rpcKey) cp = { ...cp, rpcKey, chunkSize: initialChunk.toString() }
     } catch (e) {
-      if (e instanceof ScanError) return snap('error', e.message)
-      throw e
+      return snap(
+        'error',
+        e instanceof ScanError ? e.message : `Couldn't read the saved scan: ${shortMessage(e)}`,
+      )
     }
 
     /** Public RPCs fail now and then: temporary errors wait 1 s, 2 s, 4 s, then 8 s each. */
@@ -744,7 +751,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         e instanceof ScanError
           ? e.message
           : e instanceof ConflictError
-            ? 'Another scan of this id is running in another tab.'
+            ? 'This scan was changed or deleted elsewhere (another tab, or a reset), so this run stopped.'
             : `Your RPC failed: ${shortMessage(e)}`
       // Keep what was learned (chunk size, floor) for next time, and how this run ended
       if (!(e instanceof ConflictError))

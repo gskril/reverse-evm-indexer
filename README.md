@@ -166,6 +166,12 @@ bun run e2e -- --real  # …plus a real Mainnet scan through MEV Blocker
 
 The e2e test needs Chromium. It uses Playwright's cached browser (`~/.cache/ms-playwright`), or `CHROMIUM_PATH` if set.
 
+## Known limitations
+
+- **Aborting is between requests.** `run({ signal })` stops before the next RPC call, not during one, so an in-flight `eth_getLogs` keeps the lock until it returns or times out. For an instant stop, run the scan in a worker and terminate it. Each chunk is committed atomically, so stopping anywhere is safe.
+- **`reset()` waits for a running scan of the id**, including one in another tab. An app that must delete right away can delete through its storage directly: the running scan's next commit finds its checkpoint gone and stops.
+- **Chunk sizes only shrink.** After a dense range forces a small chunk, that size is kept for that RPC until its URL changes.
+
 ## Compared to evm-indexer-t3
 
 [evm-indexer-t3](https://github.com/gskril/evm-indexer-t3) is a server: it indexes forward from a start block into SQLite or Postgres, handles reorgs with an undo log, and swaps builds with zero downtime. This library is its client-side counterpart: no server, the user's own RPC, newest results first, useful while still partial. The two share only the idea of adaptive `eth_getLogs` ranges.

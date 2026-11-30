@@ -188,7 +188,7 @@ describe('writes', () => {
     const [a, b] = await Promise.all([indexer(c, opts).run(), indexer(c, opts).run()])
     const statuses = [a.status, b.status].sort()
     expect(statuses).toEqual(['done', 'error'])
-    expect([a, b].find((r) => r.status === 'error')!.error).toMatch(/another tab/)
+    expect([a, b].find((r) => r.status === 'error')!.error).toMatch(/changed or deleted elsewhere/)
     const saved = await indexer(c, opts).read()
     expect(blocks(saved.entries)).toEqual(ALL)
     expect(saved.complete).toBe(true)
