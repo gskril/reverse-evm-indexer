@@ -620,7 +620,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
             unsupported = tagUnsupported(e)
             throw e
           }),
-        { retryable: (info) => !unsupported && classifyLogError(info) === 'temporary' },
+        {
+          retryable: (info) =>
+            !unsupported && (classifyLogError(info) === 'temporary' || TEMPORARY.test(info.message)),
+        },
       ).catch((e: unknown) => {
         if (signal?.aborted || !unsupported) throw e
         return undefined

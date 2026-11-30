@@ -365,3 +365,16 @@ describe('fourth review', () => {
     expect((await indexer(c, { dbName, floor }).read()).entries).toEqual([])
   })
 })
+
+describe('fifth review', () => {
+  it('retries a finalized-tag error that says it is temporary', async () => {
+    const c = chain()
+    c.fail('eth_getBlockByNumber', {
+      code: -32000,
+      message: 'Finalized block tag temporarily not supported while the node is syncing',
+    })
+    const r = await indexer(c, { retries: 2 }).run()
+    expect(r.status).toBe('done')
+    expect(r.finalizedHead).toBe(29_990n)
+  })
+})
