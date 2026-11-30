@@ -158,18 +158,17 @@ describe('writes', () => {
     expect(saved.scannedDownTo).toBe(29_991n)
   })
 
-  it('without locks, a second concurrent writer is refused rather than corrupting the scan', async () => {
-    const c = chain()
-    c.delayMs = 3
-    const dbName = freshDb()
-    const opts = { dbName, locks: null, initialChunkSize: 2_000n }
-    const [a, b] = await Promise.all([indexer(c, opts).run(), indexer(c, opts).run()])
-    const statuses = [a.status, b.status].sort()
-    expect(statuses).toEqual(['done', 'error'])
-    expect([a, b].find((r) => r.status === 'error')!.error).toMatch(/changed or deleted elsewhere/)
-    const saved = await indexer(c, opts).read()
-    expect(blocks(saved.entries)).toEqual(ALL)
-    expect(saved.complete).toBe(true)
+  it('needs Web Locks', async () => {
+    const locks = Object.getOwnPropertyDescriptor(globalThis.navigator, 'locks')
+    Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true })
+    try {
+      const r = await indexer(chain()).run()
+      expect(r.status).toBe('error')
+      expect(r.error).toMatch(/Web Locks/)
+    } finally {
+      if (locks) Object.defineProperty(globalThis.navigator, 'locks', locks)
+      else delete (globalThis.navigator as { locks?: unknown }).locks
+    }
   })
 })
 
@@ -184,7 +183,6 @@ describe('custom storage and per-run clients', () => {
       args: { to: ALICE },
       floor: 100n,
       storage,
-      locks: null,
       initialChunkSize: 10_000n,
       map: (log) => ({ value: log.args.value! }),
     })
@@ -317,18 +315,15 @@ describe('fifth review', () => {
 })
 
 describe('sixth review', () => {
-  it('without locks, a reset during a first run is not undone by its first commit', async () => {
+  it('a reset during a run waits for it, then deletes everything it saved', async () => {
     const c = chain()
     c.delayMs = 5
-    const storage = memoryStorage()
-    const ix = indexer(c, { storage, locks: null })
+    const ix = indexer(c, { storage: memoryStorage() })
     const running = ix.run()
     await new Promise((r) => setTimeout(r, 2))
     await ix.reset()
-    const r = await running
-    expect(r.status).toBe('error')
-    expect((await ix.read()).entries).toEqual([])
-    // A run after the reset starts over
+    expect((await running).status).toBe('done')
+    expect((await ix.read()).status).toBe('idle')
     expect(blocks((await ix.run()).entries)).toEqual(ALL)
   })
 
@@ -345,5 +340,72 @@ describe('sixth review', () => {
     expect(new Set(keys).size).toBe(keys.length)
     expect(r.entries).toHaveLength(5)
     expect(Math.max(...progress)).toBe(5)
+  })
+})
+
+describe('seventh review', () => {
+  it('shouldRun: false ends a run before it fetches or saves anything', async () => {
+    const c = chain()
+    const ix = indexer(c)
+    const r = await ix.run({ shouldRun: () => false })
+    expect(r.status).toBe('aborted')
+    expect(c.calls.eth_getLogs ?? 0).toBe(0)
+    expect((await ix.read()).status).toBe('idle')
+  })
+
+  it('a follower checks shouldRun again when it takes over', async () => {
+    const c = chain()
+    c.delayMs = 5
+    const dbName = freshDb()
+    const ctrl = new AbortController()
+    const leader = indexer(c, { dbName, initialChunkSize: 2_000n }).run({ signal: ctrl.signal })
+    await new Promise((r) => setTimeout(r, 10))
+    let on = true
+    const follower = indexer(c, { dbName, initialChunkSize: 2_000n }).run({ shouldRun: () => on })
+    await new Promise((r) => setTimeout(r, 10))
+    on = false
+    ctrl.abort()
+    await leader
+    const calls = c.calls.eth_getLogs
+    const r = await follower
+    expect(r.status).toBe('aborted')
+    expect(c.calls.eth_getLogs).toBe(calls)
+  })
+
+  it("an aborted run of a new version doesn't delete the old one", async () => {
+    const c = chain()
+    const dbName = freshDb()
+    await indexer(c, { dbName, version: 1 }).run()
+    const ctrl = new AbortController()
+    ctrl.abort()
+    const r = await indexer(c, { dbName, version: 2 }).run({ signal: ctrl.signal })
+    expect(r.status).toBe('aborted')
+    expect((await indexer(c, { dbName, version: 1 }).read()).entries).toHaveLength(4)
+  })
+
+  it("a follower with a lower floor doesn't take the leader's result as its own", async () => {
+    const c = chain()
+    c.delayMs = 3
+    const dbName = freshDb()
+    const [high, low] = await Promise.all([
+      indexer(c, { dbName, floor: 10_000n, initialChunkSize: 2_000n }).run(),
+      indexer(c, { dbName, floor: 100n, initialChunkSize: 2_000n }).run(),
+    ])
+    expect(blocks(high.entries)).toEqual([25_000n, 15_000n])
+    expect(low.floor).toBe(100n)
+    expect(blocks(low.entries)).toEqual(ALL)
+    expect(low.complete).toBe(true)
+  })
+
+  it('latestBlock covers entries stored past a lagging RPC', async () => {
+    const c = chain()
+    c.addTransfer(29_980n, TOKEN, BOB, ALICE, 1n)
+    const dbName = freshDb()
+    await indexer(c, { dbName }).run()
+    const behind = chain(29_000n)
+    const r = await indexer(c, { dbName, client: behind.client('mock://behind') }).run()
+    const newest = r.entries[0]!.blockNumber
+    expect(newest).toBe(29_980n)
+    expect(r.latestBlock! >= newest).toBe(true)
   })
 })

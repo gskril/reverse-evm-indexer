@@ -61,6 +61,7 @@ export interface Snapshot<T> {
   /** Newest first, including the unsaved tip window when this run fetched it. */
   readonly entries: readonly Entry<T>[]
   readonly floor?: bigint
+  /** The newest block the entries cover: read anything that must match them at this block. */
   readonly latestBlock?: bigint
   /** Every block from `scannedDownTo` to `finalizedHead` is stored. */
   readonly finalizedHead?: bigint
@@ -118,8 +119,8 @@ export interface ReverseIndexerOptions<TEvent extends AbiEvent | undefined, T> {
   readonly storage?: ScanStorage
   /** IndexedDB database name for the default storage. Default `reverse-evm-indexer`. */
   readonly dbName?: string
-  /** Defaults to `navigator.locks`. `null` turns cross-tab exclusion off. */
-  readonly locks?: LockManager | null
+  /** Defaults to `navigator.locks`, which is required (every current browser has it). */
+  readonly locks?: LockManager
 }
 
 export interface RunOptions<T> {
@@ -127,6 +128,12 @@ export interface RunOptions<T> {
   readonly client?: Client
   readonly signal?: AbortSignal
   readonly onProgress?: (snapshot: Snapshot<T>) => void
+  /**
+   * Asked whenever this run gets the lock and is about to scan, including after following
+   * another tab. Return false to end without fetching or saving anything (status `aborted`),
+   * e.g. when the user turned the feature off meanwhile.
+   */
+  readonly shouldRun?: () => boolean | Promise<boolean>
 }
 
 interface Broadcast<T> {
@@ -226,6 +233,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     this.ns = namespace(opts.id, this.version)
   }
 
+  private get floor() {
+    const f = BigInt(this.opts.floor)
+    return f < 0n ? 0n : f
+  }
+
   /** The Web Lock and BroadcastChannel name: per id (every version) and per store. */
   private get lockName() {
     return `reverse-evm-indexer:${this.storage.key ?? 'custom'}:${this.opts.id}`
@@ -238,9 +250,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     return this.storageInstance
   }
 
-  private get locks(): LockManager | undefined {
-    if (this.opts.locks === null) return undefined
-    return this.opts.locks ?? globalThis.navigator?.locks
+  private get locks(): LockManager {
+    const locks = this.opts.locks ?? globalThis.navigator?.locks
+    if (!locks) throw new Error('This browser doesn\'t support Web Locks, which reverse-evm-indexer needs.')
+    return locks
   }
 
   /** What's stored, without fetching anything. */
@@ -256,7 +269,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
    * Resolves with the final snapshot; doesn't reject for RPC failures (status `error`) or an
    * abort (status `aborted`).
    */
-  async run({ client, signal, onProgress }: RunOptions<T> = {}): Promise<Snapshot<T>> {
+  async run({ client, signal, onProgress, shouldRun }: RunOptions<T> = {}): Promise<Snapshot<T>> {
     const rpc = client ?? this.opts.client
     if (!rpc) throw new Error('No client: pass one to createReverseIndexer or to run()')
     const channel =
@@ -264,6 +277,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const post = (snapshot: Snapshot<T>) =>
       channel?.postMessage({ ns: this.ns, snapshot } satisfies Broadcast<T>)
     const lead = async () => {
+      if (shouldRun && !(await shouldRun())) {
+        const saved = await this.read().catch(() => this.snapshot('idle', undefined, [], []))
+        return { ...saved, status: 'aborted' as const }
+      }
       const result = await this.scan(rpc, signal, (s) => {
         onProgress?.(s)
         post(s)
@@ -272,8 +289,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       return result
     }
     try {
-      const locks = this.locks
-      if (!locks) return await lead()
+      let locks: LockManager
+      try {
+        locks = this.locks
+      } catch (e) {
+        return { ...this.snapshot('error', undefined, [], []), error: (e as Error).message }
+      }
       const led = await locks.request(this.lockName, { ifAvailable: true }, async (lock) =>
         lock ? { result: await lead() } : undefined,
       )
@@ -286,32 +307,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
 
   /** Deletes every stored version of this id. Waits for a running scan of it to finish. */
   async reset({ signal }: { signal?: AbortSignal } = {}) {
-    const wipe = async () => {
+    await this.locks.request(this.lockName, signal ? { signal } : {}, async () => {
       const cps = await this.storage.listCheckpoints(this.opts.id)
       await this.storage.deleteNamespaces(cps.map((c) => c.ns))
-    }
-    const locks = this.locks
-    if (locks) return void (await locks.request(this.lockName, signal ? { signal } : {}, wipe))
-    // Without locks a scan may be running. Leave an empty checkpoint: its next commit expects
-    // the checkpoint it last saw (or none), finds this one instead, and stops.
-    for (let attempt = 1; ; attempt++) {
-      signal?.throwIfAborted()
-      await wipe()
-      const marker: StoredCheckpoint = {
-        ns: this.ns,
-        id: this.opts.id,
-        format: FORMAT,
-        version: this.version,
-        rpcKey: '',
-        chunkSize: '1',
-        updatedAt: Date.now(),
-      }
-      try {
-        return await this.storage.commit(marker, [], undefined)
-      } catch (e) {
-        if (!(e instanceof ConflictError) || attempt >= 5) throw e
-      }
-    }
+    })
   }
 
   private follow(
@@ -344,7 +343,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           // Another version's scan holds the lock: wait for it, then run this one
           if (data.ns !== this.ns) return
           const s = data.snapshot
-          if (s.status === 'done' || s.status === 'error') return finish(s)
+          // A leader scanning to another floor isn't this run's result: run once the lock frees
+          if ((s.status === 'done' || s.status === 'error') && s.floor === this.floor)
+            return finish(s)
+          if (s.status === 'done' || s.status === 'error') return
           // The leader's own abort isn't the end: this caller takes over when the lock frees up
           if (s.status === 'aborted') return
           last = s
@@ -466,9 +468,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         throw new ScanError(
           'A newer version of this scan has replaced this one. Reload the page to use it.',
         )
-      // One generation per id: lower versions are deleted now, not kept until this one completes
       const older = all.filter((c) => c.ns !== ns)
-      if (older.length) await storage.deleteNamespaces(older.map((c) => c.ns))
       const loaded = all.find((c) => c.ns === ns)
       if (loaded) {
         expected = loaded.updatedAt
@@ -482,7 +482,15 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         }
       }
       if (cp.rpcKey !== rpcKey) cp = { ...cp, rpcKey, chunkSize: initialChunk.toString() }
+      // One generation per id: this version claims it first (so a lower one refuses to write),
+      // then the lower versions are deleted
+      if (older.length) {
+        await commit(cp, [])
+        await storage.deleteNamespaces(older.map((c) => c.ns))
+      }
     } catch (e) {
+      if (signal?.aborted || isAbort(e)) return snap('aborted')
+      if (e instanceof ConflictError) return snap('error', 'This scan was changed elsewhere (another tab, or a reset), so this run stopped.')
       return snap(
         'error',
         e instanceof ScanError ? e.message : `Couldn't read the saved scan: ${shortMessage(e)}`,
@@ -641,8 +649,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       const depth = o.fallbackDepth ?? 96n
       const finalized = finalizedBlock?.number ?? (head > depth ? head - depth : 0n)
 
-      floor = BigInt(o.floor)
-      if (floor < 0n) floor = 0n
+      floor = this.floor
       if (cp.floor !== floor.toString()) cp = { ...cp, floor: floor.toString() }
       const lowest = floor
 
@@ -660,6 +667,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         const { stopped: _s, ...rest } = cp
         cp = { ...rest, finalizedHead: storedHead.toString(), scannedDownTo: (storedHead + 1n).toString() }
       }
+      // An RPC behind the stored head still leaves those entries in the result: `latestBlock`
+      // covers them, so whatever is read "as of" it (a nonce, a balance) matches them
+      if (storedHead > head) latest = storedHead
       report(snap('scanning'))
 
       // 1. Forward: from the stored head up to the new finalized block

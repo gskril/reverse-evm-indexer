@@ -47,6 +47,7 @@ const result = await indexer.run({
   client,                                 // optional: overrides the indexer's client for this run
   signal: controller.signal,
   onProgress: (snapshot) => render(snapshot),
+  shouldRun: () => isStillEnabled(),      // optional: asked under the lock before scanning
 })
 ```
 
@@ -66,7 +67,7 @@ const result = await indexer.run({
 | `fallbackDepth` | Default `96n`. How far behind the tip to treat as final, used only when the RPC's error explicitly says it doesn't know the `finalized` tag (any other failure is retried, then ends the run). This is an assumption, not a guarantee: on chains without real finality, pick a depth you trust. |
 | `retries` | Default `8` attempts for temporary errors (1 s, 2 s, 4 s, then 8 s apart). |
 | `storage` | For tests: `memoryStorage()`. Default IndexedDB (see [Storage and versions](#storage-and-versions)). |
-| `dbName`, `locks` | Default to `reverse-evm-indexer` and `navigator.locks`. Pass `locks: null` to turn off cross-tab exclusion. |
+| `dbName`, `locks` | Default to `reverse-evm-indexer` and `navigator.locks`. Web Locks are required (every current browser has them; Safari since 15.4); without them `run()` ends with an error. |
 
 ### Snapshots
 
@@ -106,9 +107,10 @@ How duplicate scans are prevented:
   - It shows the saved scan right away.
   - It relays the leader's snapshots (status `following`) from a BroadcastChannel.
   - It queues for the lock. When the leader finishes, the follower resolves with the leader's result. If the leader's tab closes or its run is aborted, the lock frees up and the follower carries on from the last saved chunk.
-  - The leader's last message can arrive after the lock frees. Then the follower runs once itself: a quick refresh that fetches only the tip window and any newly finalized blocks.
+  - The leader's last message can arrive after the lock frees. Then the follower runs once itself: a quick refresh that fetches only the tip window and any newly finalized blocks. It also runs itself when the leader scanned to a different floor.
+- `run({ shouldRun })` is asked each time a run gets the lock, before it fetches anything, including a follower taking over. Return false to end it, e.g. when the user turned the feature off in another tab.
 - React StrictMode's double effects, two tabs, or a tab plus a worker all end up with one scan.
-- Browsers without Web Locks (Safari before 15.4) just scan. Every commit checks that the stored checkpoint is the one the scan last saw, so if two scans of one id run at once, the second one stops with an error instead of overwriting the first.
+- Every commit also checks that the stored checkpoint is the one the scan last saw, so a write that slipped past the lock stops with an error instead of overwriting.
 
 Typical wiring (see the example):
 
@@ -130,10 +132,10 @@ Snapshots are structured-cloneable, so they can be posted straight from the work
   - a `checkpoints` store, keyed by namespace;
   - an `entries` store, keyed by `[namespace, block, logIndex]`.
 - The namespace is `id + version + the library's storage format`.
-- **Your `version` changes:** the first run of the new version deletes the old version's checkpoint and entries, then scans from scratch. Only one copy is ever kept. A tab still running the old version gets an error ("A newer version of this scan has replaced this one") instead of writing.
+- **Your `version` changes:** the first run of the new version saves its own checkpoint, then deletes the old version's checkpoint and entries, and scans from scratch. Only one copy is ever kept. A tab still running the old version gets an error ("A newer version of this scan has replaced this one") instead of writing.
 - **The library's storage format changes:** it does the same thing.
 - **The database layout itself changes:** opening the database drops every store and recreates it. Tabs still open on the old layout lose their connection, so they can't write over the new data.
-- `reset()` deletes every version of an id. It waits for a running scan to finish. Without Web Locks it leaves an empty checkpoint behind, so a scan that was already running stops at its next commit instead of writing the data back.
+- `reset()` deletes every version of an id, holding the lock, so it waits for a running scan to finish.
 - The learned chunk size is stored per RPC, keyed by a hash of the URL rather than the URL itself, since URLs often contain API keys.
 
 ## Example
