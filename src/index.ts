@@ -12,6 +12,7 @@ export {
 export {
   ConflictError,
   indexedDBStorage,
+  isNewerScan,
   memoryStorage,
   type ScanStorage,
   type StoredCheckpoint,

@@ -216,3 +216,72 @@ describe('custom storage and per-run clients', () => {
     expect(blocks((await ix.read()).entries)).toEqual(ALL)
   })
 })
+
+describe('second review', () => {
+  it('retries an HTTP failure that quotes "finalized" in the request body', async () => {
+    const c = chain()
+    c.fail('eth_getBlockByNumber', {
+      status: 502,
+      message: 'HTTP request failed. Request body: {"method":"eth_getBlockByNumber","params":["finalized",false]}',
+    })
+    const r = await indexer(c).run()
+    expect(r.finalizedHead).toBe(29_990n)
+  })
+
+  it('a floor raised past the stored range and lowered again leaves no gap', async () => {
+    const c = chain()
+    const dbName = freshDb()
+    await indexer(c, { dbName, floor: 20_000n }).run() // stored: 20,000–29,990
+    c.head = 50_000n
+    c.addTransfer(35_000n, TOKEN, BOB, ALICE, 1n)
+    c.addTransfer(45_000n, TOKEN, BOB, ALICE, 1n)
+    const raised = await indexer(c, { dbName, floor: 40_000n }).run()
+    expect(blocks(raised.entries)).toEqual([45_000n])
+    const lowered = await indexer(c, { dbName, floor: 20_000n }).run()
+    expect(blocks(lowered.entries)).toEqual([45_000n, 35_000n, 25_000n])
+    expect(lowered.complete).toBe(true)
+  })
+
+  it('a floor that resolves into the tip window filters the tip and keeps the scan incomplete', async () => {
+    const c = chain()
+    c.addTransfer(29_993n, TOKEN, BOB, ALICE, 1n)
+    c.addTransfer(29_997n, TOKEN, BOB, ALICE, 1n)
+    const dbName = freshDb()
+    await indexer(c, { dbName, version: 1 }).run()
+    const v2 = indexer(c, { dbName, version: 2, floor: { timestamp: timestampOf(29_995n) } })
+    const r = await v2.run()
+    expect(blocks(r.entries)).toEqual([29_997n])
+    expect(r.complete).toBe(false)
+    expect((await indexer(c, { dbName, version: 1 }).read()).status).toBe('saved')
+  })
+
+  it("independent stores don't share a lock or results", async () => {
+    const a = chain()
+    const b = chain()
+    a.delayMs = 3
+    const make = (c: MockChain) =>
+      createReverseIndexer({
+        id: 'same-id',
+        client: c.client(),
+        address: TOKEN,
+        event: transferEvent,
+        args: { to: ALICE },
+        floor: 100n,
+        storage: memoryStorage(),
+        initialChunkSize: 10_000n,
+      })
+    const [ra, rb] = await Promise.all([make(a).run(), make(b).run()])
+    expect(ra.status).toBe('done')
+    expect(rb.status).toBe('done')
+    expect(b.calls.eth_getLogs).toBeGreaterThan(0)
+  })
+
+  it('storage refuses a write under a lower version once a higher one exists', async () => {
+    const storage = memoryStorage()
+    const base = { id: 'x', format: 1, rpcKey: 'k', chunkSize: '1' }
+    await storage.commit({ ...base, ns: 'x2', version: 2, updatedAt: 1 }, [], undefined)
+    await expect(
+      storage.commit({ ...base, ns: 'x1', version: 1, updatedAt: 1 }, [], undefined),
+    ).rejects.toThrow(/newer version/)
+  })
+})

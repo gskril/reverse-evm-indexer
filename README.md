@@ -59,7 +59,7 @@ const result = await indexer.run({
 | `version` | A positive integer, default `1`. Bump it whenever stored entries would come out differently (new `map`, filter or event). |
 | `client` | Any viem `Client`. Use `retryCount: 0`: the indexer does its own retries. Optional if you pass one to each `run()`. The learned chunk size is keyed by the transport's URL. |
 | `address`, `event`, `args`, `strict` | Passed to `eth_getLogs`, as in viem's `getLogs`. Leave out `event` to get every log from `address`. |
-| `floor` | The lowest block scanned. A block number, `{ timestamp }` (seconds or a `Date`), `{ deployment: address }`, or `({ client, finalized }) => Promise<bigint>`. Non-numeric floors are resolved once and stored, unless they resolve above the finalized block (a future time, or a contract deployed in the tip window). In that case they're resolved again next run. The floor also limits forward scans and the tip window. Lowering it later continues the scan down to the new floor. Raising it hides stored entries below it. |
+| `floor` | The lowest block scanned. A block number, `{ timestamp }` (seconds or a `Date`), `{ deployment: address }`, or `({ client, finalized, latest }) => Promise<bigint>`. Non-numeric floors are resolved once against the latest block and stored. If one resolves above the finalized block (a future time, or a contract deployed in the tip window), it isn't stored: it's resolved again next run, and the scan isn't `complete` until then. The floor also limits forward scans and the tip window. Lowering it later continues the scan down to the new floor. Raising it hides stored entries below it. If it's raised past everything stored, a new range starts at the floor, and lowering it again re-fetches the blocks in between. |
 | `map` | Turns a log into the stored value; return `undefined` to skip the log. The value must survive `structuredClone` (bigints are fine). Defaults to the log itself. |
 | `stopWhen` | `(entry) => boolean`. Means nothing older than the matching entry is needed, e.g. the event that created the contract you're watching. A match in a saved range ends the scan for good (`complete: true`). A match in the unsaved tip window only skips this run's backward scan. |
 | `timestamps` | Read block timestamps for logs that don't include them (one header request per block). |
@@ -102,7 +102,7 @@ const result = await indexer.run({
 
 How duplicate scans are prevented:
 
-- `run()` asks for the Web Lock `reverse-evm-indexer:<dbName>:<id>` with `ifAvailable`. Whoever gets it scans. The lock covers every version of an id, so an old tab and a freshly deployed one never write at the same time.
+- `run()` asks for the Web Lock `reverse-evm-indexer:<storage key>:<id>` with `ifAvailable`. Whoever gets it scans. The lock covers every version of an id, so an old tab and a freshly deployed one never write at the same time.
 - Everyone else becomes a follower:
   - It shows the saved scan right away.
   - It relays the leader's snapshots (status `following`) from a BroadcastChannel.
@@ -133,7 +133,7 @@ Snapshots are structured-cloneable, so they can be posted straight from the work
 - The namespace is `id + version + the library's storage format`.
 - **Your `version` changes:** the new namespace starts empty and scans from scratch. The old version's data stays until the new scan completes, then both its checkpoint and its entries are deleted in one transaction. Only one complete copy is ever kept. A tab still running the old version afterwards gets an error ("A newer version of this scan has replaced this one") instead of writing.
 - **The library's storage format changes:** it does the same thing.
-- **The database layout itself changes:** opening the database drops every store and recreates it.
+- **The database layout itself changes:** opening the database drops every store and recreates it. Tabs still open on the old layout lose their connection, so they can't write over the new data.
 - `reset()` deletes every version of an id. It waits for a running scan to finish.
 - The learned chunk size is stored per RPC, keyed by a hash of the URL rather than the URL itself, since URLs often contain API keys.
 
@@ -142,7 +142,8 @@ Snapshots are structured-cloneable, so they can be posted straight from the work
 Pass `storage` to keep scans somewhere else, e.g. behind an app's own IndexedDB layer. A `ScanStorage` has five methods: `getCheckpoint`, `listCheckpoints`, `getEntries`, `commit` and `deleteNamespaces`. Two rules matter:
 
 - `commit(checkpoint, entries, expected)` must write the entries and the checkpoint in one transaction.
-- It must reject with `ConflictError` if the stored checkpoint's `updatedAt` isn't `expected`.
+- Inside that transaction, it must reject with `ConflictError` if the stored checkpoint's `updatedAt` isn't `expected`, or if a checkpoint of the same id is newer (`isNewerScan`).
+- Give the storage a `key` that names the underlying store. Scans coordinate (one lock, one channel) only with scans whose storage has the same key. The defaults use `indexeddb:<name>` and a random key per `memoryStorage()`.
 
 `memoryStorage()` in `src/storage.ts` is a short reference implementation. Entry values are whatever `map` returns, so an adapter can validate them on read.
 

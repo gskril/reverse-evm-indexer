@@ -27,6 +27,7 @@ import {
   type StoredCheckpoint,
   type StoredEntry,
   indexedDBStorage,
+  isNewerScan,
   namespace,
 } from './storage'
 
@@ -39,7 +40,11 @@ export type Floor =
   /** The block this contract was deployed in. Needs an RPC that serves old state. Resolved once. */
   | { readonly deployment: Address }
   /** Anything else. Resolved once per version: bump `version` to resolve it again. */
-  | ((ctx: { readonly client: Client; readonly finalized: bigint }) => Promise<bigint>)
+  | ((ctx: {
+      readonly client: Client
+      readonly finalized: bigint
+      readonly latest: bigint
+    }) => Promise<bigint>)
 
 export type IndexedLog<TEvent extends AbiEvent | undefined> = GetLogsReturnType<TEvent>[number]
 
@@ -184,6 +189,14 @@ const fromStored = <T>(e: StoredEntry): Entry<T> => ({
   value: e.value as T,
 })
 
+/** `found` merged into `list`, newest first, one entry per log (a re-fetched block replaces). */
+function merge<T>(list: readonly Entry<T>[], found: readonly Entry<T>[]): Entry<T>[] {
+  if (found.length === 0) return list as Entry<T>[]
+  const key = (e: Entry<T>) => `${e.blockNumber}:${e.logIndex}`
+  const fresh = new Set(found.map(key))
+  return [...found, ...list.filter((e) => !fresh.has(key(e)))].sort(byNewest)
+}
+
 const byNewest = <T>(a: Entry<T>, b: Entry<T>) =>
   a.blockNumber === b.blockNumber
     ? b.logIndex - a.logIndex
@@ -199,22 +212,21 @@ function floorSource(floor: Floor): string {
   return `t:${t instanceof Date ? Math.floor(t.getTime() / 1000) : t}`
 }
 
-/** An RPC that doesn't know the `finalized` tag, as opposed to one failing for a moment. */
+/**
+ * An RPC saying it doesn't know the `finalized` tag, as opposed to one failing for a moment.
+ * Only JSON-RPC errors count: an HTTP failure (which has a status, and may quote the request
+ * body) is retried.
+ */
 const UNSUPPORTED_TAG =
-  /finali[sz]ed|block tag|unknown block|invalid (block|argument|param)|unsupported|not supported/i
+  /unknown block|invalid block (tag|number|param)|block tag|unsupported|not supported|finali[sz]ed block (is )?not (found|available|supported)/i
 const tagUnsupported = (info: ErrorInfo) =>
-  info.status !== 429 &&
+  info.status === undefined &&
   info.code !== 429 &&
   (info.code === -32602 || info.code === -32601 || UNSUPPORTED_TAG.test(info.message))
-
-/** Which of two scans of an id is newer: by storage format, then version. */
-const newer = (a: { format: number; version: number }, b: { format: number; version: number }) =>
-  a.format !== b.format ? a.format > b.format : a.version > b.version
 
 export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T = IndexedLog<TEvent>> {
   readonly ns: string
   readonly version: number
-  private readonly lockName: string
   private storageInstance: ScanStorage | undefined
 
   constructor(private readonly opts: ReverseIndexerOptions<TEvent, T>) {
@@ -222,7 +234,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     if (!Number.isSafeInteger(this.version) || this.version < 1)
       throw new Error('`version` must be a positive integer')
     this.ns = namespace(opts.id, this.version)
-    this.lockName = `reverse-evm-indexer:${opts.dbName ?? 'reverse-evm-indexer'}:${opts.id}`
+  }
+
+  /** The Web Lock and BroadcastChannel name: per id (every version) and per store. */
+  private get lockName() {
+    return `reverse-evm-indexer:${this.storage.key ?? 'custom'}:${this.opts.id}`
   }
 
   private get storage(): ScanStorage {
@@ -358,12 +374,14 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     cp: StoredCheckpoint | undefined,
     stored: readonly Entry<T>[],
     tip: readonly Entry<T>[],
-    extra: { error?: string; latest?: bigint; floor?: bigint } = {},
+    extra: { error?: string; latest?: bigint; floor?: bigint; floorPending?: boolean } = {},
   ): Snapshot<T> {
     const floor = extra.floor ?? big(cp?.floor)
     const head = big(cp?.finalizedHead)
     const down = big(cp?.scannedDownTo)
-    const complete = !!cp?.stopped || (floor !== undefined && down !== undefined && down <= floor)
+    const complete =
+      !!cp?.stopped ||
+      (!extra.floorPending && floor !== undefined && down !== undefined && down <= floor)
     let progress = 0
     if (complete) progress = 1
     else if (head !== undefined && down !== undefined && floor !== undefined && head >= floor) {
@@ -415,11 +433,13 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     let tip: Entry<T>[] = []
     let latest: bigint | undefined
     let floor: bigint | undefined
+    let floorPending = false
     const snap = (status: ScanStatus, error?: string) =>
       this.snapshot(status, cp, stored, tip, {
         ...(error ? { error } : {}),
         ...(latest !== undefined ? { latest } : {}),
         ...(floor !== undefined ? { floor } : {}),
+        floorPending,
       })
 
     const commit = async (next: StoredCheckpoint, entries: readonly Entry<T>[]) => {
@@ -437,16 +457,21 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     try {
       // A higher version of this id replaces this one: don't write under it
       const all = await storage.listCheckpoints(o.id)
-      const current = { format: FORMAT, version: this.version }
-      if (all.some((c) => newer(c, current)))
+      if (all.some((c) => isNewerScan(c, cp)))
         throw new ScanError(
           'A newer version of this scan has replaced this one. Reload the page to use it.',
         )
       const loaded = all.find((c) => c.ns === ns)
       if (loaded) {
-        cp = loaded
         expected = loaded.updatedAt
-        stored = (await storage.getEntries(ns)).map((e) => fromStored<T>(e)).sort(byNewest)
+        // A checkpoint in another layout (from an older build) is replaced, not resumed
+        if (loaded.format === FORMAT && loaded.version === this.version) {
+          cp = loaded
+          stored = (await storage.getEntries(ns)).map((e) => fromStored<T>(e)).sort(byNewest)
+        } else {
+          await storage.deleteNamespaces([ns])
+          expected = undefined
+        }
       }
       if (cp.rpcKey !== rpcKey) cp = { ...cp, rpcKey, chunkSize: initialChunk.toString() }
     } catch (e) {
@@ -587,57 +612,54 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         if (signal?.aborted || !tagUnsupported(errorInfo(e))) throw e
         return undefined
       })
+      if (finalizedBlock && finalizedBlock.number == null)
+        throw new ScanError("Your RPC's finalized block has no number.")
       const depth = o.fallbackDepth ?? 96n
       const finalized = finalizedBlock?.number ?? (head > depth ? head - depth : 0n)
 
-      // The floor, resolved once per source. One past the finalized block (a future time, say)
-      // isn't stored: it's resolved again next run.
+      // The floor, resolved once per source, against the latest block. One above the finalized
+      // block (a future time, a contract deployed in the tip window) isn't stored: it's resolved
+      // again next run, and until then the scan can't be complete.
       const source = floorSource(o.floor)
       if (cp.floor !== undefined && cp.floorSource === source) floor = BigInt(cp.floor)
       else {
         const f = o.floor
-        floor =
-          typeof f === 'bigint' || typeof f === 'number'
-            ? BigInt(f)
-            : await retry(() =>
-                typeof f === 'function'
-                  ? f({ client, finalized })
-                  : 'deployment' in f
-                    ? findDeploymentBlock(client, f.deployment, { latest: finalized })
-                    : findBlockByTimestamp(client, f.timestamp, { latest: finalized }),
-              )
+        const fixed = typeof f === 'bigint' || typeof f === 'number'
+        floor = fixed
+          ? BigInt(f)
+          : await retry(() =>
+              typeof f === 'function'
+                ? f({ client, finalized, latest: head })
+                : 'deployment' in f
+                  ? findDeploymentBlock(client, f.deployment, { latest: head })
+                  : findBlockByTimestamp(client, f.timestamp, { latest: head }),
+            )
         if (floor < 0n) floor = 0n
         const { floor: _f, floorSource: _s, ...rest } = cp
-        cp =
-          floor <= finalized || typeof f === 'bigint' || typeof f === 'number'
-            ? { ...rest, floor: floor.toString(), floorSource: source }
-            : rest
+        floorPending = !fixed && floor > finalized
+        cp = floorPending ? rest : { ...rest, floor: floor.toString(), floorSource: source }
       }
       const lowest = floor
 
-      // A first scan starts at the finalized block with nothing scanned yet
-      const storedHead = cp.finalizedHead !== undefined ? BigInt(cp.finalizedHead) : finalized
-      cp = {
-        ...cp,
-        finalizedHead: storedHead.toString(),
-        scannedDownTo: cp.scannedDownTo ?? (storedHead + 1n).toString(),
+      // A first scan starts at the finalized block with nothing scanned yet. When everything
+      // stored is below a raised floor, a new range starts at the floor: the blocks in between
+      // aren't marked scanned, so lowering the floor again fetches them.
+      let storedHead = cp.finalizedHead !== undefined ? BigInt(cp.finalizedHead) : finalized
+      if (cp.finalizedHead === undefined || storedHead + 1n < lowest) {
+        if (cp.finalizedHead !== undefined) storedHead = lowest - 1n < finalized ? lowest - 1n : finalized
+        cp = { ...cp, finalizedHead: storedHead.toString(), scannedDownTo: (storedHead + 1n).toString() }
       }
       report(snap('scanning'))
 
-      // 1. Forward: from the stored head up to the new finalized block. Blocks below the floor
-      // are counted as scanned without fetching them.
+      // 1. Forward: from the stored head up to the new finalized block
       if (storedHead < finalized) {
         const from = storedHead + 1n
-        if (from < lowest) {
-          const skipTo = lowest - 1n < finalized ? lowest - 1n : finalized
-          await commit({ ...cp, finalizedHead: skipTo.toString() }, [])
-        }
         await chunks('forward', from > lowest ? from : lowest, finalized, async (_, end, found) => {
           await commit(
             { ...cp, finalizedHead: end.toString(), stopped: !!cp.stopped || matches(found) },
             found,
           )
-          stored = [...found, ...stored]
+          stored = merge(stored, found)
           report(snap('scanning'))
         })
       }
@@ -666,7 +688,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         await chunks('backward', lowest, top, async (start, _, found) => {
           const stopped = !!cp.stopped || matches(found)
           await commit({ ...cp, scannedDownTo: start.toString(), stopped }, found)
-          stored = [...stored, ...found]
+          stored = merge(stored, found)
           report(snap('scanning'))
           return stopped
         })
@@ -677,7 +699,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       // in the tip window could still be reorged away.
       if (result.complete) {
         const others = (await storage.listCheckpoints(o.id)).filter(
-          (c) => c.ns !== ns && !newer(c, { format: FORMAT, version: this.version }),
+          (c) => c.ns !== ns && !isNewerScan(c, cp),
         )
         await storage.deleteNamespaces(others.map((c) => c.ns))
       }

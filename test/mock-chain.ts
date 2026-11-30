@@ -26,7 +26,9 @@ export interface MockLog {
 }
 
 export interface RpcFailure {
-  code: number
+  code?: number
+  /** An HTTP status, as from a failed fetch. */
+  status?: number
   message: string
 }
 
