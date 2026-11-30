@@ -219,9 +219,11 @@ function floorSource(floor: Floor): string {
  * Anything else, including HTTP failures, is retried.
  */
 const TAG = /finali[sz]ed|block tag|blocktag/i
-const REJECTED = /unknown|invalid|unsupported|not supported|not (yet )?(found|available|implemented)|unrecognized/i
+const REJECTED = /unknown|invalid|unsupported|not supported|not implemented|unrecognized/i
+const TEMPORARY = /temporar|rate.?limit|try again|timeout|timed out|busy|overload/i
 function tagUnsupported(e: unknown): boolean {
-  if (errorInfo(e).status !== undefined) return false
+  const info = errorInfo(e)
+  if (info.status !== undefined || info.code === 429 || TEMPORARY.test(info.message)) return false
   for (let cur = e, i = 0; cur && i < 10; i++) {
     const details = (cur as { details?: unknown }).details
     if (typeof details === 'string' && TAG.test(details) && REJECTED.test(details)) return true
@@ -633,7 +635,13 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       // filters entries, it's resolved again next run, and until it settles the scan isn't
       // complete.
       const source = floorSource(o.floor)
-      if (cp.floor !== undefined && cp.floorSource === source && !cp.floorPending)
+      if (
+        cp.floor !== undefined &&
+        cp.floorSource === source &&
+        // A pending floor is resolved again, once the RPC has reached it (a lagging RPC would
+        // resolve it lower and expose entries it hides)
+        (!cp.floorPending || head < BigInt(cp.floor))
+      )
         floor = BigInt(cp.floor)
       else {
         const f = o.floor

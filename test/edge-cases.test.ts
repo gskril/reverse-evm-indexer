@@ -338,3 +338,30 @@ describe('third review', () => {
     expect(saved.complete).toBe(false)
   })
 })
+
+describe('fourth review', () => {
+  it('retries a temporary "finalized block not available" error', async () => {
+    const c = chain()
+    c.fail('eth_getBlockByNumber', {
+      code: -32000,
+      message: 'Finalized block temporarily not available: rate limit exceeded',
+    })
+    const r = await indexer(c).run()
+    expect(r.finalizedHead).toBe(29_990n)
+  })
+
+  it("a lagging RPC doesn't lower a pending floor", async () => {
+    const c = chain()
+    c.addTransfer(29_950n, TOKEN, BOB, ALICE, 1n)
+    const dbName = freshDb()
+    const floor = { timestamp: timestampOf(30_001n) }
+    await indexer(c, { dbName }).run()
+    const pending = await indexer(c, { dbName, floor }).run()
+    expect(pending.floor).toBe(30_001n)
+    const behind = chain(29_900n)
+    const lagging = await indexer(c, { dbName, floor, client: behind.client('mock://behind') }).run()
+    expect(lagging.floor).toBe(30_001n)
+    expect(lagging.entries).toEqual([])
+    expect((await indexer(c, { dbName, floor }).read()).entries).toEqual([])
+  })
+})
