@@ -76,7 +76,7 @@ const result = await indexer.run({
 ```ts
 {
   status: 'idle' | 'saved' | 'scanning' | 'following' | 'done' | 'error' | 'aborted',
-  error?: string,               // readable, e.g. "Your RPC doesn't serve historical logs: …"
+  error?: string,               // set exactly when status is 'error', e.g. "Your RPC doesn't serve historical logs: …"
   entries: Entry<T>[],          // newest first, including the unsaved tip window
   floor?, latestBlock?, finalizedHead?, scannedDownTo?: bigint,
   complete: boolean,            // the saved scan reached the floor, or stopWhen matched a saved entry

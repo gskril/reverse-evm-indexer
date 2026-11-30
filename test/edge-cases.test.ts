@@ -526,3 +526,61 @@ describe('ninth review', () => {
     expect(higher.latestBlock).toBe(higher.finalizedHead)
   })
 })
+
+describe('explicit follower phases', () => {
+  const lockOf = (key: string | undefined) => `reverse-evm-indexer:${key}:edge:transfers`
+
+  /** Holds the scan's lock, as another tab would, until `release()`. */
+  function holdLock(name: string) {
+    let release!: () => void
+    const held = new Promise<void>((r) => (release = r))
+    const acquired = new Promise<void>((ready) =>
+      navigator.locks.request(name, async () => {
+        ready()
+        await held
+      }),
+    )
+    return { acquired, release }
+  }
+
+  it("a follower that starts scanning doesn't report 'following' afterwards", async () => {
+    const c = chain()
+    c.delayMs = 5
+    const storage = memoryStorage()
+    // The follower's first read of what's saved resolves only after it's scanning itself
+    const getScan = storage.getScan.bind(storage)
+    storage.getScan = async (ns) => {
+      await new Promise((r) => setTimeout(r, 50))
+      return getScan(ns)
+    }
+    const other = holdLock(lockOf(storage.key))
+    await other.acquired
+    const statuses: string[] = []
+    const run = indexer(c, { storage, initialChunkSize: 1_000n }).run({
+      onProgress: (s) => statuses.push(s.status),
+    })
+    setTimeout(other.release, 5)
+    expect((await run).status).toBe('done')
+    expect(statuses.slice(statuses.indexOf('scanning'))).not.toContain('following')
+  })
+
+  it('an aborted follower that took over resolves once its scan has stopped', async () => {
+    const c = chain()
+    c.delayMs = 5
+    const storage = memoryStorage()
+    const other = holdLock(lockOf(storage.key))
+    await other.acquired
+    const ctrl = new AbortController()
+    const run = indexer(c, { storage, initialChunkSize: 1_000n }).run({
+      signal: ctrl.signal,
+      onProgress: (s) => {
+        if (s.status === 'scanning') ctrl.abort()
+      },
+    })
+    other.release()
+    expect((await run).status).toBe('aborted')
+    // The lock is free: nothing of the aborted run is still writing
+    const free = await navigator.locks.request(lockOf(storage.key), { ifAvailable: true }, (l) => !!l)
+    expect(free).toBe(true)
+  })
+})

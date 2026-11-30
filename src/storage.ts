@@ -14,7 +14,7 @@ import type { Hex } from 'viem'
  */
 export const DB_VERSION = 2
 /** Part of every namespace: bumped when the library's scan semantics change. */
-export const FORMAT = 2
+export const FORMAT = 3
 
 export interface StoredCheckpoint {
   readonly ns: string
@@ -26,13 +26,18 @@ export interface StoredCheckpoint {
   readonly chunkSize: string
   /** The floor the stored range was scanned against. */
   readonly floor?: string
-  /** Every block from scannedDownTo to finalizedHead is stored. */
-  readonly finalizedHead?: string
-  readonly scannedDownTo?: string
-  /** `stopWhen` matched a stored entry: nothing older is needed. */
-  readonly stopped?: boolean
+  /** What's stored. Absent until a run learns the finalized block. */
+  readonly range?: StoredRange
   /** Increases with every write; commits compare it to catch a concurrent writer. */
   readonly updatedAt: number
+}
+
+/** Every block from `down` to `head` is stored; `down` is `head + 1` before any is. */
+export interface StoredRange {
+  readonly head: string
+  readonly down: string
+  /** `stopWhen` matched an entry in the range: nothing older is needed. */
+  readonly stopped?: boolean
 }
 
 export interface StoredEntry {
@@ -153,13 +158,16 @@ export function indexedDBStorage(
       open.onsuccess = () => {
         const d = open.result
         // Let a tab with a newer version of the library upgrade the database; reopen on next use
+        const opened = connection
+        // Only this connection's own end clears it, not a later one's
+        const forget = () => {
+          if (connection === opened) connection = undefined
+        }
         d.onversionchange = () => {
           d.close()
-          connection = undefined
+          forget()
         }
-        d.onclose = () => {
-          connection = undefined
-        }
+        d.onclose = forget
         resolve(d)
       }
       open.onerror = () => {

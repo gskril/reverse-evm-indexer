@@ -25,6 +25,7 @@ import {
   FORMAT,
   type ScanStorage,
   type StoredCheckpoint,
+  type StoredRange,
   type StoredEntry,
   indexedDBStorage,
   isNewerScan,
@@ -55,9 +56,8 @@ export type ScanStatus =
   | 'error'
   | 'aborted'
 
-export interface Snapshot<T> {
-  readonly status: ScanStatus
-  readonly error?: string
+/** What a snapshot says about the scan, whatever its status. */
+export interface ScanState<T> {
   /** Newest first, including the unsaved tip window when this run fetched it. */
   readonly entries: readonly Entry<T>[]
   readonly floor?: bigint
@@ -71,6 +71,31 @@ export interface Snapshot<T> {
   /** The share of blocks from the floor to the finalized head that are scanned, 0 to 1. */
   readonly progress: number
 }
+
+/** `error` is set exactly when `status` is `'error'`. */
+export type Snapshot<T> = ScanState<T> &
+  (
+    | { readonly status: 'error'; readonly error: string }
+    | { readonly status: Exclude<ScanStatus, 'error'>; readonly error?: undefined }
+  )
+
+/** A snapshot under another (non-error) status, e.g. a leader's shown as `following`. */
+const withStatus = <T>(s: Snapshot<T>, status: Exclude<ScanStatus, 'error'>): Snapshot<T> => {
+  const { error: _error, status: _status, ...state } = s
+  return { ...state, status }
+}
+
+/**
+ * A run that found another tab or worker scanning:
+ * - waiting: shows the other scan's progress (`last` is the latest);
+ * - leading: got the lock and scans itself; the other scan's messages and this run's first read
+ *   of storage no longer count, and an abort is left to its own scan;
+ * - finished: resolved.
+ */
+type FollowPhase<T> =
+  | { readonly kind: 'waiting'; readonly last?: Snapshot<T> }
+  | { readonly kind: 'leading' }
+  | { readonly kind: 'finished' }
 
 export interface ReverseIndexerOptions<TEvent extends AbiEvent | undefined, T> {
   /** Names this scan in storage, e.g. `my-app:transfers:1:0xabc…`. Include the chain id. */
@@ -262,7 +287,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const { checkpoint: cp, entries: saved } = await this.storage.getScan(this.ns)
     // Judged against this caller's floor: a scan saved to another floor may not be complete for it
     const floor = { floor: this.floor }
-    if (!cp?.finalizedHead) return this.snapshot('idle', cp, [], [], floor)
+    if (!cp?.range) return this.snapshot('idle', cp, [], [], floor)
     const entries = saved.map((e) => fromStored<T>(e))
     return this.snapshot('saved', cp, entries.sort(byNewest), [], floor)
   }
@@ -282,7 +307,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const lead = async () => {
       if (shouldRun && !(await shouldRun())) {
         const saved = await this.read().catch(() => this.snapshot('idle', undefined, [], []))
-        return { ...saved, status: 'aborted' as const }
+        return withStatus(saved, 'aborted')
       }
       const result = await this.scan(rpc, signal, (s) => {
         onProgress?.(s)
@@ -296,7 +321,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       try {
         locks = this.locks
       } catch (e) {
-        return { ...this.snapshot('error', undefined, [], []), error: (e as Error).message }
+        return this.snapshot('error', undefined, [], [], { error: (e as Error).message })
       }
       const led = await locks.request(this.lockName, { ifAvailable: true }, async (lock) =>
         lock ? { result: await lead() } : undefined,
@@ -335,24 +360,33 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
   ): Promise<Snapshot<T>> {
     return new Promise<Snapshot<T>>((resolve, reject) => {
       const waiting = new AbortController()
-      let settled = false
-      let last: Snapshot<T> | undefined
-      const finish = (s: Snapshot<T>) => {
-        if (settled) return
-        settled = true
+      let phase: FollowPhase<T> = { kind: 'waiting' }
+      const settle = (done: () => void) => {
+        if (phase.kind === 'finished') return
+        phase = { kind: 'finished' }
         waiting.abort()
         signal?.removeEventListener('abort', onAbort)
         if (channel) channel.onmessage = null
-        resolve(s)
+        done()
       }
-      const onAbort = () =>
-        finish({ ...(last ?? this.snapshot('idle', undefined, [], [])), status: 'aborted' })
+      const finish = (s: Snapshot<T>) => settle(() => resolve(s))
+      const show = (s: Snapshot<T>) => {
+        if (phase.kind !== 'waiting') return
+        phase = { kind: 'waiting', last: s }
+        onProgress?.(withStatus(s, 'following'))
+      }
+      // While leading, this run's scan sees the same signal and ends itself, lock released
+      const onAbort = () => {
+        if (phase.kind === 'waiting')
+          finish(withStatus(phase.last ?? this.snapshot('idle', undefined, [], []), 'aborted'))
+      }
       if (signal?.aborted) return onAbort()
       signal?.addEventListener('abort', onAbort, { once: true })
 
       // Listen before anything is awaited, so no message is missed
       if (channel)
         channel.onmessage = ({ data }: MessageEvent<Broadcast<T>>) => {
+          if (phase.kind !== 'waiting') return
           // Another version's scan holds the lock: wait for it, then run this one
           if (data.ns !== this.ns) return
           const s = data.snapshot
@@ -362,14 +396,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           // own once the lock frees, as it does when the leader is aborted.
           if (s.status === 'done') return finish(s)
           if (s.status === 'error' || s.status === 'aborted') return
-          last = s
-          onProgress?.({ ...s, status: 'following' })
+          show(s)
         }
       this.read().then(
         (s) => {
-          if (settled || last) return
-          last = s
-          onProgress?.({ ...s, status: 'following' })
+          // Only until the leader's first message
+          if (phase.kind === 'waiting' && !phase.last) show(s)
         },
         () => {},
       )
@@ -378,13 +410,15 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         .request(this.lockName, { signal: waiting.signal }, async () => {
           // The leader's last message can land after the lock frees. Then this run is a quick
           // refresh (what the leader saved isn't fetched again), not a duplicate scan.
-          if (settled) return
-          if (channel) channel.onmessage = null
-          finish(await lead())
+          if (phase.kind !== 'waiting') return undefined
+          phase = { kind: 'leading' }
+          return await lead()
         })
-        .catch((e: unknown) => {
-          if (!settled) reject(e)
-        })
+        // Resolved once the lock is released, like a run that led from the start
+        .then(
+          (result) => result && finish(result),
+          (e: unknown) => settle(() => reject(e)),
+        )
     })
   }
 
@@ -396,12 +430,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     extra: { error?: string; latest?: bigint; floor?: bigint } = {},
   ): Snapshot<T> {
     const floor = extra.floor ?? big(cp?.floor)
-    const head = big(cp?.finalizedHead)
-    const down = big(cp?.scannedDownTo)
+    const head = big(cp?.range?.head)
+    const down = big(cp?.range?.down)
     // The entries go up to the stored head even when the RPC's latest block is lower
     const latest =
       head !== undefined && (extra.latest === undefined || head > extra.latest) ? head : extra.latest
-    const complete = !!cp?.stopped || (floor !== undefined && down !== undefined && down <= floor)
+    const complete = !!cp?.range?.stopped || (floor !== undefined && down !== undefined && down <= floor)
     let progress = 0
     if (complete) progress = 1
     else if (head !== undefined && down !== undefined && floor !== undefined && head >= floor) {
@@ -412,9 +446,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     // A raised floor hides what was stored below it
     if (floor !== undefined && entries.some((e) => e.blockNumber < floor))
       entries = entries.filter((e) => e.blockNumber >= floor)
-    return {
-      status,
-      ...(extra.error ? { error: extra.error } : {}),
+    const state: ScanState<T> = {
       entries,
       ...(floor !== undefined ? { floor } : {}),
       ...(latest !== undefined ? { latestBlock: latest } : {}),
@@ -423,6 +455,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       complete,
       progress,
     }
+    return status === 'error'
+      ? { ...state, status, error: extra.error ?? 'The scan failed.' }
+      : { ...state, status }
   }
 
   private async scan(
@@ -651,22 +686,18 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     try {
       const head = await retry(() => getBlockNumber(client, { cacheTime: 0 }))
       latest = head
-      // Retried like any call, except when the RPC says it doesn't know the tag
-      let unsupported = false
+      // Retried like any call; an RPC that doesn't know the tag gives `undefined` at once
       const finalizedBlock = await retry(
         () =>
           getBlock(client, { blockTag: 'finalized' }).catch((e: unknown) => {
-            unsupported = tagUnsupported(e)
+            if (tagUnsupported(e)) return undefined
             throw e
           }),
         {
           retryable: (info) =>
-            !unsupported && (classifyLogError(info) === 'temporary' || TEMPORARY.test(info.message)),
+            classifyLogError(info) === 'temporary' || TEMPORARY.test(info.message),
         },
-      ).catch((e: unknown) => {
-        if (signal?.aborted || !unsupported) throw e
-        return undefined
-      })
+      )
       if (finalizedBlock && finalizedBlock.number == null)
         throw new ScanError("Your RPC's finalized block has no number.")
       const depth = o.fallbackDepth ?? 96n
@@ -681,32 +712,38 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       // aren't marked scanned, so lowering the floor again fetches them.
       // (Against an RPC behind the stored head, the range is kept until it catches up.) The new
       // range starts without a stopWhen match: one below it says nothing about the gap.
-      let storedHead = cp.finalizedHead !== undefined ? BigInt(cp.finalizedHead) : finalized
+      const empty = (head: bigint): StoredRange => ({
+        head: head.toString(),
+        down: (head + 1n).toString(),
+      })
       const rebased = lowest - 1n < finalized ? lowest - 1n : finalized
-      if (cp.finalizedHead === undefined) {
-        cp = { ...cp, finalizedHead: storedHead.toString(), scannedDownTo: (storedHead + 1n).toString() }
-      } else if (storedHead + 1n < lowest && rebased > storedHead) {
-        storedHead = rebased
-        const { stopped: _s, ...rest } = cp
-        cp = { ...rest, finalizedHead: storedHead.toString(), scannedDownTo: (storedHead + 1n).toString() }
+      let range: StoredRange = !cp.range
+        ? empty(finalized)
+        : BigInt(cp.range.head) + 1n < lowest && rebased > BigInt(cp.range.head)
+          ? empty(rebased)
+          : cp.range
+      cp = { ...cp, range }
+      /** Saves the range with what was found in it. */
+      const save = async (next: StoredRange, found: readonly Entry<T>[]) => {
+        await commit({ ...cp, range: next }, found)
+        range = next
+        stored = merge(stored, found)
+        report(snap('scanning'))
       }
       report(snap('scanning'))
 
       // 1. Forward: from the stored head up to the new finalized block
+      const storedHead = BigInt(range.head)
       if (storedHead < finalized) {
         const from = storedHead + 1n
         await chunks('forward', from > lowest ? from : lowest, finalized, async (_, end, found) => {
-          await commit(
-            { ...cp, finalizedHead: end.toString(), stopped: !!cp.stopped || matches(found) },
-            found,
-          )
-          stored = merge(stored, found)
-          report(snap('scanning'))
+          const stopped = !!range.stopped || matches(found)
+          await save({ ...range, head: end.toString(), ...(stopped ? { stopped } : {}) }, found)
         })
       }
 
       // 2. The tip window: re-fetched every run, never saved
-      const tipFrom = BigInt(cp.finalizedHead!) + 1n
+      const tipFrom = BigInt(range.head) + 1n
       let tipStopped = false
       tip = []
       if (head >= tipFrom) {
@@ -718,8 +755,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       }
 
       // 3. Backward: from below what's stored down to the floor
-      const top = BigInt(cp.scannedDownTo!) - 1n
-      const needed = !cp.stopped && !tipStopped && top >= lowest
+      const top = BigInt(range.down) - 1n
+      const needed = !range.stopped && !tipStopped && top >= lowest
       if (needed && top > finalized)
         // The RPC is behind the saved scan: what it'd return for those blocks may be incomplete
         throw new ScanError(
@@ -727,10 +764,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         )
       if (needed)
         await chunks('backward', lowest, top, async (start, _, found) => {
-          const stopped = !!cp.stopped || matches(found)
-          await commit({ ...cp, scannedDownTo: start.toString(), stopped }, found)
-          stored = merge(stored, found)
-          report(snap('scanning'))
+          const stopped = matches(found)
+          await save({ ...range, down: start.toString(), ...(stopped ? { stopped } : {}) }, found)
           return stopped
         })
 
