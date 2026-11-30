@@ -214,15 +214,21 @@ function floorSource(floor: Floor): string {
 
 /**
  * An RPC saying it doesn't know the `finalized` tag, as opposed to one failing for a moment.
- * Only JSON-RPC errors count: an HTTP failure (which has a status, and may quote the request
- * body) is retried.
+ * Only the RPC's own error text counts (viem's `details`): viem's messages quote the request,
+ * which contains "finalized". It must name the tag and say it's unknown, invalid or unsupported.
+ * Anything else, including HTTP failures, is retried.
  */
-const UNSUPPORTED_TAG =
-  /unknown block|invalid block (tag|number|param)|block tag|unsupported|not supported|finali[sz]ed block (is )?not (found|available|supported)/i
-const tagUnsupported = (info: ErrorInfo) =>
-  info.status === undefined &&
-  info.code !== 429 &&
-  (info.code === -32602 || info.code === -32601 || UNSUPPORTED_TAG.test(info.message))
+const TAG = /finali[sz]ed|block tag|blocktag/i
+const REJECTED = /unknown|invalid|unsupported|not supported|not (yet )?(found|available|implemented)|unrecognized/i
+function tagUnsupported(e: unknown): boolean {
+  if (errorInfo(e).status !== undefined) return false
+  for (let cur = e, i = 0; cur && i < 10; i++) {
+    const details = (cur as { details?: unknown }).details
+    if (typeof details === 'string' && TAG.test(details) && REJECTED.test(details)) return true
+    cur = (cur as { cause?: unknown }).cause
+  }
+  return false
+}
 
 export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T = IndexedLog<TEvent>> {
   readonly ns: string
@@ -374,14 +380,15 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     cp: StoredCheckpoint | undefined,
     stored: readonly Entry<T>[],
     tip: readonly Entry<T>[],
-    extra: { error?: string; latest?: bigint; floor?: bigint; floorPending?: boolean } = {},
+    extra: { error?: string; latest?: bigint; floor?: bigint } = {},
   ): Snapshot<T> {
     const floor = extra.floor ?? big(cp?.floor)
     const head = big(cp?.finalizedHead)
     const down = big(cp?.scannedDownTo)
+    // A pending floor (above the finalized block) overrides both ways of being complete
     const complete =
-      !!cp?.stopped ||
-      (!extra.floorPending && floor !== undefined && down !== undefined && down <= floor)
+      !cp?.floorPending &&
+      (!!cp?.stopped || (floor !== undefined && down !== undefined && down <= floor))
     let progress = 0
     if (complete) progress = 1
     else if (head !== undefined && down !== undefined && floor !== undefined && head >= floor) {
@@ -433,13 +440,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     let tip: Entry<T>[] = []
     let latest: bigint | undefined
     let floor: bigint | undefined
-    let floorPending = false
     const snap = (status: ScanStatus, error?: string) =>
       this.snapshot(status, cp, stored, tip, {
         ...(error ? { error } : {}),
         ...(latest !== undefined ? { latest } : {}),
         ...(floor !== undefined ? { floor } : {}),
-        floorPending,
       })
 
     const commit = async (next: StoredCheckpoint, entries: readonly Entry<T>[]) => {
@@ -606,10 +611,16 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       const head = await retry(() => getBlockNumber(client, { cacheTime: 0 }))
       latest = head
       // Retried like any call, except when the RPC says it doesn't know the tag
-      const finalizedBlock = await retry(() => getBlock(client, { blockTag: 'finalized' }), {
-        retryable: (info) => classifyLogError(info) === 'temporary' && !tagUnsupported(info),
-      }).catch((e: unknown) => {
-        if (signal?.aborted || !tagUnsupported(errorInfo(e))) throw e
+      let unsupported = false
+      const finalizedBlock = await retry(
+        () =>
+          getBlock(client, { blockTag: 'finalized' }).catch((e: unknown) => {
+            unsupported = tagUnsupported(e)
+            throw e
+          }),
+        { retryable: (info) => !unsupported && classifyLogError(info) === 'temporary' },
+      ).catch((e: unknown) => {
+        if (signal?.aborted || !unsupported) throw e
         return undefined
       })
       if (finalizedBlock && finalizedBlock.number == null)
@@ -618,10 +629,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       const finalized = finalizedBlock?.number ?? (head > depth ? head - depth : 0n)
 
       // The floor, resolved once per source, against the latest block. One above the finalized
-      // block (a future time, a contract deployed in the tip window) isn't stored: it's resolved
-      // again next run, and until then the scan can't be complete.
+      // block (a future time, a contract deployed in the tip window) is stored as pending: it
+      // filters entries, it's resolved again next run, and until it settles the scan isn't
+      // complete.
       const source = floorSource(o.floor)
-      if (cp.floor !== undefined && cp.floorSource === source) floor = BigInt(cp.floor)
+      if (cp.floor !== undefined && cp.floorSource === source && !cp.floorPending)
+        floor = BigInt(cp.floor)
       else {
         const f = o.floor
         const fixed = typeof f === 'bigint' || typeof f === 'number'
@@ -635,19 +648,29 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
                   : findBlockByTimestamp(client, f.timestamp, { latest: head }),
             )
         if (floor < 0n) floor = 0n
-        const { floor: _f, floorSource: _s, ...rest } = cp
-        floorPending = !fixed && floor > finalized
-        cp = floorPending ? rest : { ...rest, floor: floor.toString(), floorSource: source }
+        const { floorPending: _p, ...rest } = cp
+        cp = {
+          ...rest,
+          floor: floor.toString(),
+          floorSource: source,
+          ...(!fixed && floor > finalized ? { floorPending: true } : {}),
+        }
       }
       const lowest = floor
 
       // A first scan starts at the finalized block with nothing scanned yet. When everything
       // stored is below a raised floor, a new range starts at the floor: the blocks in between
       // aren't marked scanned, so lowering the floor again fetches them.
+      // (Against an RPC behind the stored head, the range is kept until it catches up.) The new
+      // range starts without a stopWhen match: one below it says nothing about the gap.
       let storedHead = cp.finalizedHead !== undefined ? BigInt(cp.finalizedHead) : finalized
-      if (cp.finalizedHead === undefined || storedHead + 1n < lowest) {
-        if (cp.finalizedHead !== undefined) storedHead = lowest - 1n < finalized ? lowest - 1n : finalized
+      const rebased = lowest - 1n < finalized ? lowest - 1n : finalized
+      if (cp.finalizedHead === undefined) {
         cp = { ...cp, finalizedHead: storedHead.toString(), scannedDownTo: (storedHead + 1n).toString() }
+      } else if (storedHead + 1n < lowest && rebased > storedHead) {
+        storedHead = rebased
+        const { stopped: _s, ...rest } = cp
+        cp = { ...rest, finalizedHead: storedHead.toString(), scannedDownTo: (storedHead + 1n).toString() }
       }
       report(snap('scanning'))
 

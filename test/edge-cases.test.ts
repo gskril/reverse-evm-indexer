@@ -285,3 +285,56 @@ describe('second review', () => {
     ).rejects.toThrow(/newer version/)
   })
 })
+
+describe('third review', () => {
+  it("doesn't fall back to the depth for an unrelated 'not supported' error", async () => {
+    const c = chain()
+    c.fail('eth_getBlockByNumber', { code: -32000, message: 'Requested API key is not supported' })
+    const r = await indexer(c, { retries: 2 }).run()
+    // A refusal like this ends the run; it never guesses finality from the depth
+    expect(r.status).toBe('error')
+    expect(r.finalizedHead).toBeUndefined()
+  })
+
+  it('a saved stopWhen match is dropped when the range is rebased past it', async () => {
+    const c = chain()
+    const dbName = freshDb()
+    const stopWhen = (e: Entry<unknown>) => e.blockNumber === 25_000n
+    expect((await indexer(c, { dbName, stopWhen }).run()).complete).toBe(true)
+    c.head = 50_000n
+    c.addTransfer(35_000n, TOKEN, BOB, ALICE, 1n)
+    await indexer(c, { dbName, stopWhen, floor: 40_000n }).run()
+    const lowered = await indexer(c, { dbName, stopWhen, floor: 20_000n }).run()
+    expect(blocks(lowered.entries)).toEqual([35_000n, 25_000n])
+    expect(lowered.complete).toBe(true)
+  })
+
+  it('keeps the stored range when rebasing against a lagging RPC', async () => {
+    const c = chain()
+    const dbName = freshDb()
+    c.addTransfer(29_983n, TOKEN, BOB, ALICE, 1n)
+    await indexer(c, { dbName }).run() // stored through 29,990
+    const behind = chain(29_985n)
+    behind.addTransfer(29_983n, TOKEN, BOB, ALICE, 1n)
+    const client = behind.client('mock://behind')
+    await indexer(c, { dbName, client, floor: 31_000n }).run()
+    const lowered = await indexer(c, { dbName, client }).run()
+    const keys = lowered.entries.map((e) => `${e.blockNumber}:${e.logIndex}`)
+    expect(new Set(keys).size).toBe(keys.length)
+  })
+
+  it('a pending floor is kept on read and blocks completion even after a stop', async () => {
+    const c = chain()
+    const dbName = freshDb()
+    const stopWhen = (e: Entry<unknown>) => e.blockNumber === 1_500n
+    await indexer(c, { dbName, version: 1 }).run()
+    await indexer(c, { dbName, version: 2, stopWhen }).run()
+    const pending = indexer(c, { dbName, version: 2, stopWhen, floor: { timestamp: timestampOf(40_000n) } })
+    const r = await pending.run()
+    expect(r.complete).toBe(false)
+    expect(r.entries).toEqual([])
+    const saved = await pending.read()
+    expect(saved.entries).toEqual([])
+    expect(saved.complete).toBe(false)
+  })
+})

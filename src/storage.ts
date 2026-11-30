@@ -14,7 +14,7 @@ import type { Hex } from 'viem'
  */
 export const DB_VERSION = 2
 /** Part of every namespace: bumped when the library's scan semantics change. */
-export const FORMAT = 1
+export const FORMAT = 2
 
 export interface StoredCheckpoint {
   readonly ns: string
@@ -28,6 +28,8 @@ export interface StoredCheckpoint {
   readonly floor?: string
   /** What the floor was resolved from, so a changed `floor` option is resolved again. */
   readonly floorSource?: string
+  /** The floor resolved above the finalized block: resolved again next run. */
+  readonly floorPending?: boolean
   /** Every block from scannedDownTo to finalizedHead is stored. */
   readonly finalizedHead?: string
   readonly scannedDownTo?: string
