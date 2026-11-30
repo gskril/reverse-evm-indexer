@@ -2,7 +2,7 @@
 // versions, stopWhen and the races between tabs.
 import 'fake-indexeddb/auto'
 
-import { type Address, getAddress } from 'viem'
+import { type Address, TimeoutError, getAddress } from 'viem'
 import { describe, expect, it } from 'vitest'
 
 import { type Entry, createReverseIndexer, findDeploymentBlock, memoryStorage } from '../src'
@@ -119,6 +119,72 @@ describe('RPC failures', () => {
     expect(lagging.scannedDownTo).toBe(29_991n)
     expect(lagging.latestBlock).toBe(29_990n)
     expect(blocks((await indexer(c, { dbName }).run()).entries)).toEqual(ALL)
+  })
+
+  it('shrinks a range that times out, and reports a timeout elsewhere as an error', async () => {
+    const c = chain()
+    const request = c.request.bind(c)
+    c.request = async (method, params, signal) => {
+      const [f] = (params ?? []) as [{ fromBlock: string; toBlock: string }]
+      if (method === 'eth_getLogs' && BigInt(f.toBlock) - BigInt(f.fromBlock) >= 1_000n)
+        throw new TimeoutError({ body: {}, url: 'mock://rpc' })
+      return request(method, params, signal)
+    }
+    const r = await indexer(c).run()
+    expect(blocks(r.entries)).toEqual(ALL)
+    expect(c.calls.eth_getLogs).toBeLessThan(40)
+
+    const down = chain()
+    down.request = async () => {
+      throw new TimeoutError({ body: {}, url: 'mock://rpc/1000blocks' })
+    }
+    expect((await indexer(down, { retries: 1 }).run()).status).toBe('error')
+  })
+
+  it("doesn't keep a chunk size a timeout shrank, or count a timeout in map()", async () => {
+    const c = chain()
+    const dbName = freshDb()
+    const request = c.request.bind(c)
+    let timeouts = Number.POSITIVE_INFINITY
+    c.request = async (method, params, signal) => {
+      if (method === 'eth_getLogs' && timeouts-- > 0)
+        throw new TimeoutError({ body: {}, url: 'mock://rpc/1000blocks' })
+      return request(method, params, signal)
+    }
+    expect((await indexer(c, { dbName }).run()).error).toMatch(/timed out even for one block/)
+    timeouts = 1
+    // The tip times out once: the backward pass still uses the full size
+    c.ranges = []
+    expect((await indexer(c, { dbName }).run()).status).toBe('done')
+    expect(c.ranges.some(([from, to]) => to - from + 1n === 10_000n)).toBe(true)
+    const firstSize = async (o: Record<string, unknown> = {}) => {
+      c.ranges = []
+      c.head += 20_000n
+      await indexer(c, { dbName, ...o }).run()
+      const [from, to] = c.ranges[0]!
+      return to - from + 1n
+    }
+    expect(await firstSize()).toBe(10_000n)
+    let mapTimeouts = 1
+    const map = (log: { args: { value?: bigint } }) => {
+      if (mapTimeouts-- > 0) throw new TimeoutError({ body: {}, url: 'mock://rpc' })
+      return { value: log.args.value }
+    }
+    c.addTransfer(c.head + 5_000n, TOKEN, BOB, ALICE, 1n)
+    await expect(firstSize({ map })).resolves.toBe(10_000n)
+    expect(mapTimeouts).toBe(0)
+    expect(await firstSize()).toBe(10_000n)
+  })
+
+  it('an abort cancels the request in flight', async () => {
+    const c = chain()
+    c.delayMs = 10_000
+    const ctrl = new AbortController()
+    const t0 = Date.now()
+    const run = indexer(c).run({ signal: ctrl.signal })
+    setTimeout(() => ctrl.abort(), 50)
+    expect((await run).status).toBe('aborted')
+    expect(Date.now() - t0).toBeLessThan(1_000)
   })
 
   it('counts a log the RPC returns twice once', async () => {

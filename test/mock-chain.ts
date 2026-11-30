@@ -112,7 +112,7 @@ export class MockChain {
     return BigInt(tag)
   }
 
-  async request(method: string, params: unknown[] = []): Promise<unknown> {
+  async request(method: string, params: unknown[] = [], signal?: AbortSignal): Promise<unknown> {
     this.calls[method] = (this.calls[method] ?? 0) + 1
     const failure = this.failures[method]?.shift()
     if (failure) throw failure
@@ -140,7 +140,14 @@ export class MockChain {
         const from = BigInt(f.fromBlock)
         const to = BigInt(f.toBlock)
         this.ranges.push([from, to])
-        if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs))
+        if (this.delayMs)
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, this.delayMs)
+            signal?.addEventListener('abort', () => {
+              clearTimeout(timer)
+              reject(signal.reason)
+            })
+          })
         if (to - from + 1n > this.maxRange)
           throw { code: -32602, message: this.rangeMessage.replace('{n}', String(this.maxRange)) }
         const addresses = f.address
@@ -178,8 +185,8 @@ export class MockChain {
   client(url = 'mock://rpc') {
     const transport = custom(
       {
-        request: ({ method, params }: { method: string; params?: unknown[] }) =>
-          this.request(method, params),
+        request: ({ method, params }: { method: string; params?: unknown[] }, o?: { signal?: AbortSignal }) =>
+          this.request(method, params, o?.signal),
       },
       { retryCount: 0 },
     )

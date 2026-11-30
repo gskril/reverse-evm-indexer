@@ -7,11 +7,11 @@ Index EVM logs in the browser, newest first, using only an RPC URL the user prov
 - **Newest first.** Scans back from the chain tip, so recent activity shows up in the first few requests.
 - **Resumable.** Every chunk is saved to IndexedDB along with its checkpoint in one transaction. A scan can stop anywhere (closed tab, refused RPC), and the next run fetches only new blocks before carrying on down.
 - **Reorg-free.** Only finalized blocks are saved. The blocks above the finalized block (the tip window) are fetched fresh on every run and never stored.
-- **Works with any RPC.** Range errors shrink the chunk tenfold (1M, 100k, 10k…), or straight to the limit the RPC names in its error message. Temporary errors are retried for about a minute. Refusals (pruned node, no archive access) end the run with a readable message.
+- **Works with any RPC.** Range errors and `eth_getLogs` timeouts shrink the chunk tenfold (1M, 100k, 10k…), or straight to the limit the RPC names in its error message. Temporary errors are retried for about a minute. Refusals (pruned node, no archive access) end the run with a readable message.
 - **One scan per origin.** A Web Lock lets one tab or worker scan an id. Others follow its progress over a BroadcastChannel and take over if it stops.
 - **Versioned.** If you bump `version`, the old version's data is deleted and the scan re-indexes from scratch.
 
-Its only dependency is `viem` (a peer dependency).
+Its only dependency is `viem` 2.57.9 or later (a peer dependency).
 
 ## Install
 
@@ -160,6 +160,6 @@ The e2e test needs Chromium. It uses Playwright's cached browser (`~/.cache/ms-p
 
 ## Known limitations
 
-- **Aborting is between requests.** `run({ signal })` stops before the next RPC call, not during one, so an in-flight `eth_getLogs` keeps the lock until it returns or times out. For an instant stop, run the scan in a worker and terminate it. Each chunk is committed atomically, so stopping anywhere is safe.
+- **Aborting cancels the request in flight only over HTTP.** viem's WebSocket transport ignores the signal: the run still ends at once, but the request completes in the background.
 - **`reset()` waits for a running scan of the id**, including one in another tab. Pass a `signal` to give up waiting.
 - **Chunk sizes only shrink.** After a dense range forces a small chunk, that size is kept for that RPC until its URL changes.

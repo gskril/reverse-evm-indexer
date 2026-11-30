@@ -4,7 +4,7 @@
 import type { AbiEvent, Address, Client, GetLogsParameters, GetLogsReturnType, Hex } from 'viem'
 import { getBlock, getBlockNumber, getLogs } from 'viem/actions'
 
-import { type ErrorInfo, classifyLogError, errorInfo, isAbort, rangeHint, shortMessage } from './errors'
+import { classifyLogError, errorInfo, isAbort, isTimeout, rangeHint, shortMessage } from './errors'
 import {
   ConflictError,
   FORMAT,
@@ -320,11 +320,13 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
   }
 
   private async scan(
-    client: Client,
+    rpc: Client,
     signal: AbortSignal | undefined,
     report: (s: Snapshot<T>) => void,
   ): Promise<Snapshot<T>> {
     const { opts: o, ns, storage, floor } = this
+    // Its own requests, caches and batches, all cancelled by an abort
+    const client = signal ? rpc.scope({ signal }) : rpc
     const initialChunk = o.initialChunkSize ?? 1_000_000n
     const transport = client.transport as { url?: string; key?: string }
     const rpcKey = hashKey(transport.url ?? transport.key ?? 'default')
@@ -387,8 +389,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       fn: () => Promise<A>,
       {
         times = o.retries ?? 8,
-        retryable = (info: ErrorInfo) => classifyLogError(info) === 'temporary',
-      }: { times?: number; retryable?: (info: ErrorInfo) => boolean } = {},
+        retryable = (e: unknown) => classifyLogError(errorInfo(e)) === 'temporary',
+      }: { times?: number; retryable?: (e: unknown) => boolean } = {},
     ): Promise<A> => {
       for (let attempt = 1; ; attempt++) {
         signal?.throwIfAborted()
@@ -396,7 +398,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           return await fn()
         } catch (e) {
           if (signal?.aborted) throw signal.reason
-          if (attempt >= times || !retryable(errorInfo(e))) throw e
+          if (attempt >= times || !retryable(e)) throw e
           await sleep(Math.min(1000 * 2 ** (attempt - 1), 8000), signal)
         }
       }
@@ -415,8 +417,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       return timestamps.get(block)
     }
 
-    const fetchEntries = async (fromBlock: bigint, toBlock: bigint): Promise<Entry<T>[]> => {
-      const logs = await retry(
+    const fetchLogs = (fromBlock: bigint, toBlock: bigint) =>
+      retry(
         () =>
           getLogs(client, {
             ...(o.address ? { address: o.address as Address | Address[] } : {}),
@@ -426,7 +428,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
             fromBlock,
             toBlock,
           } as never) as Promise<IndexedLog<TEvent>[]>,
+        // A range that times out is likely too large: shrink it instead
+        { retryable: (e) => !isTimeout(e) && classifyLogError(errorInfo(e)) === 'temporary' },
       )
+
+    const toEntries = async (logs: IndexedLog<TEvent>[], fromBlock: bigint, toBlock: bigint) => {
       const out: Entry<T>[] = []
       const seen = new Set<string>()
       for (const log of logs) {
@@ -460,8 +466,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
 
     const shrink = (size: bigint, span: bigint, e: unknown) => {
       if (span <= 1n)
-        throw new ScanError(`Your RPC won't serve logs even one block at a time: ${shortMessage(e)}`)
-      const hint = rangeHint(errorInfo(e).message)
+        throw new ScanError(
+          isTimeout(e)
+            ? `Your RPC timed out even for one block: ${shortMessage(e)}`
+            : `Your RPC won't serve logs even one block at a time: ${shortMessage(e)}`,
+        )
+      const hint = isTimeout(e) ? undefined : rangeHint(errorInfo(e).message)
       if (hint !== undefined && hint < span) return hint
       let next = size
       while (next >= span && next > 1n) next /= 10n
@@ -474,15 +484,23 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       hi: bigint,
       onChunk: (start: bigint, end: bigint, found: Entry<T>[]) => Promise<boolean | void>,
     ) => {
+      // A timeout may be an outage rather than a large range: its smaller size is never saved,
+      // and holds only for this pass
+      let timeoutCap: bigint | undefined
       while (lo <= hi) {
-        const size = BigInt(cp.chunkSize)
+        const saved = BigInt(cp.chunkSize)
+        const size = timeoutCap !== undefined && timeoutCap < saved ? timeoutCap : saved
         const start = direction === 'backward' && hi - size + 1n > lo ? hi - size + 1n : lo
         const end = direction === 'forward' && lo + size - 1n < hi ? lo + size - 1n : hi
-        let found: Entry<T>[]
+        let logs: IndexedLog<TEvent>[]
         try {
-          found = await fetchEntries(start, end)
+          logs = await fetchLogs(start, end)
         } catch (e) {
           if (signal?.aborted) throw e
+          if (isTimeout(e)) {
+            timeoutCap = shrink(size, end - start + 1n, e)
+            continue
+          }
           const kind = classifyLogError(errorInfo(e))
           if (kind === 'refused')
             throw new ScanError(`Your RPC doesn't serve historical logs: ${shortMessage(e)}`)
@@ -490,6 +508,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           cp = { ...cp, chunkSize: shrink(size, end - start + 1n, e).toString() }
           continue
         }
+        const found = await toEntries(logs, start, end).catch((e: unknown) => {
+          if (signal?.aborted) throw e
+          throw new ScanError(`Couldn't read a log with map(): ${shortMessage(e)}`)
+        })
         if (await onChunk(start, end, found)) return
         if (direction === 'forward') lo = end + 1n
         else hi = start - 1n
@@ -505,7 +527,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
             if (tagUnsupported(e)) return undefined
             throw e
           }),
-        { retryable: (info) => classifyLogError(info) === 'temporary' || TEMPORARY.test(info.message) },
+        {
+          retryable: (e) => {
+            const info = errorInfo(e)
+            return classifyLogError(info) === 'temporary' || TEMPORARY.test(info.message)
+          },
+        },
       )
       if (finalizedBlock && finalizedBlock.number == null)
         throw new ScanError("Your RPC's finalized block has no number.")

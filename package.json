@@ -17,7 +17,7 @@
     "e2e": "bun test/e2e/run.ts"
   },
   "peerDependencies": {
-    "viem": "^2.30.0"
+    "viem": "^2.57.9"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

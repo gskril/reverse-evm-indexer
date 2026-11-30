@@ -80,5 +80,14 @@ export function shortMessage(e: unknown): string {
   return (m.split('\n')[0] ?? '').slice(0, 300)
 }
 
-export const isAbort = (e: unknown) =>
-  e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError')
+const named = (e: unknown, name: string) => {
+  for (let cur = e, i = 0; cur && i < 10; i++) {
+    if ((cur as { name?: unknown }).name === name) return true
+    cur = (cur as { cause?: unknown }).cause
+  }
+  return false
+}
+
+export const isAbort = (e: unknown) => named(e, 'AbortError')
+/** viem's request timeout. */
+export const isTimeout = (e: unknown) => named(e, 'TimeoutError')
