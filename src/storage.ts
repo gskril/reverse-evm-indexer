@@ -63,6 +63,8 @@ export interface ScanStorage {
   listCheckpoints(id: string): Promise<StoredCheckpoint[]>
   /** A namespace's entries, in any order. */
   getEntries(ns: string): Promise<StoredEntry[]>
+  /** A namespace's checkpoint and entries, read in one transaction. */
+  getScan(ns: string): Promise<{ checkpoint?: StoredCheckpoint; entries: StoredEntry[] }>
   /**
    * Writes the entries and the checkpoint in one transaction: all or nothing. Rejects with a
    * `ConflictError`, writing nothing, if, inside that transaction:
@@ -180,6 +182,14 @@ export function indexedDBStorage(
       const tx = (await db()).transaction(ENTRIES, 'readonly')
       return req(tx.objectStore(ENTRIES).getAll(nsRange(ns)) as IDBRequest<StoredEntry[]>)
     },
+    async getScan(ns) {
+      const tx = (await db()).transaction([CHECKPOINTS, ENTRIES], 'readonly')
+      const [checkpoint, entries] = await Promise.all([
+        req(tx.objectStore(CHECKPOINTS).get(ns) as IDBRequest<StoredCheckpoint | undefined>),
+        req(tx.objectStore(ENTRIES).getAll(nsRange(ns)) as IDBRequest<StoredEntry[]>),
+      ])
+      return checkpoint ? { checkpoint, entries } : { entries }
+    },
     async commit(checkpoint, entries, expected) {
       const tx = (await db()).transaction([CHECKPOINTS, ENTRIES], 'readwrite')
       const finished = done(tx)
@@ -237,6 +247,11 @@ export function memoryStorage(): ScanStorage {
     listCheckpoints: async (id) =>
       structuredClone([...checkpoints.values()].filter((c) => c.id === id)),
     getEntries: async (ns) => structuredClone([...(entries.get(ns)?.values() ?? [])]),
+    async getScan(ns) {
+      const checkpoint = structuredClone(checkpoints.get(ns))
+      const list = structuredClone([...(entries.get(ns)?.values() ?? [])])
+      return checkpoint ? { checkpoint, entries: list } : { entries: list }
+    },
     async commit(checkpoint, list, expected) {
       const sameId = [...checkpoints.values()].filter((c) => c.id === checkpoint.id)
       const refused = conflict(checkpoint, expected, checkpoints.get(checkpoint.ns), sameId)

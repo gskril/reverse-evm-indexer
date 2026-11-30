@@ -258,9 +258,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
 
   /** What's stored, without fetching anything. */
   async read(): Promise<Snapshot<T>> {
-    const cp = await this.storage.getCheckpoint(this.ns)
+    // One transaction, so a reset can't land between the checkpoint and its entries
+    const { checkpoint: cp, entries: saved } = await this.storage.getScan(this.ns)
     if (!cp?.finalizedHead) return this.snapshot('idle', cp, [], [])
-    const entries = (await this.storage.getEntries(this.ns)).map((e) => fromStored<T>(e))
+    const entries = saved.map((e) => fromStored<T>(e))
     return this.snapshot('saved', cp, entries.sort(byNewest), [])
   }
 
@@ -305,9 +306,17 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     }
   }
 
-  /** Deletes every stored version of this id. Waits for a running scan of it to finish. */
-  async reset({ signal }: { signal?: AbortSignal } = {}) {
+  /**
+   * Deletes every stored version of this id. Waits for a running scan of it to finish. `when`
+   * is asked once the lock is held: false keeps everything (e.g. the feature was turned back
+   * on meanwhile).
+   */
+  async reset({
+    signal,
+    when,
+  }: { signal?: AbortSignal; when?: () => boolean | Promise<boolean> } = {}) {
     await this.locks.request(this.lockName, signal ? { signal } : {}, async () => {
+      if (when && !(await when())) return
       const cps = await this.storage.listCheckpoints(this.opts.id)
       await this.storage.deleteNamespaces(cps.map((c) => c.ns))
     })
@@ -343,12 +352,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           // Another version's scan holds the lock: wait for it, then run this one
           if (data.ns !== this.ns) return
           const s = data.snapshot
-          // A leader scanning to another floor isn't this run's result: run once the lock frees
-          if ((s.status === 'done' || s.status === 'error') && s.floor === this.floor)
-            return finish(s)
-          if (s.status === 'done' || s.status === 'error') return
-          // The leader's own abort isn't the end: this caller takes over when the lock frees up
-          if (s.status === 'aborted') return
+          // A leader scanning to another floor isn't this run's scan: run once the lock frees
+          if (s.floor !== this.floor) return
+          // Its success is this run's result. Its failure may be its RPC's: this run tries its
+          // own once the lock frees, as it does when the leader is aborted.
+          if (s.status === 'done') return finish(s)
+          if (s.status === 'error' || s.status === 'aborted') return
           last = s
           onProgress?.({ ...s, status: 'following' })
         }
@@ -385,6 +394,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const floor = extra.floor ?? big(cp?.floor)
     const head = big(cp?.finalizedHead)
     const down = big(cp?.scannedDownTo)
+    // The entries go up to the stored head even when the RPC's latest block is lower
+    const latest =
+      extra.latest !== undefined && head !== undefined && head > extra.latest ? head : extra.latest
     const complete = !!cp?.stopped || (floor !== undefined && down !== undefined && down <= floor)
     let progress = 0
     if (complete) progress = 1
@@ -401,7 +413,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       ...(extra.error ? { error: extra.error } : {}),
       entries,
       ...(floor !== undefined ? { floor } : {}),
-      ...(extra.latest !== undefined ? { latestBlock: extra.latest } : {}),
+      ...(latest !== undefined ? { latestBlock: latest } : {}),
       ...(head !== undefined ? { finalizedHead: head } : {}),
       ...(down !== undefined ? { scannedDownTo: down } : {}),
       complete,
@@ -486,6 +498,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       // then the lower versions are deleted
       if (older.length) {
         await commit(cp, [])
+        signal?.throwIfAborted()
         await storage.deleteNamespaces(older.map((c) => c.ns))
       }
     } catch (e) {
@@ -667,9 +680,6 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         const { stopped: _s, ...rest } = cp
         cp = { ...rest, finalizedHead: storedHead.toString(), scannedDownTo: (storedHead + 1n).toString() }
       }
-      // An RPC behind the stored head still leaves those entries in the result: `latestBlock`
-      // covers them, so whatever is read "as of" it (a nonce, a balance) matches them
-      if (storedHead > head) latest = storedHead
       report(snap('scanning'))
 
       // 1. Forward: from the stored head up to the new finalized block

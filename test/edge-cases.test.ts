@@ -409,3 +409,88 @@ describe('seventh review', () => {
     expect(r.latestBlock! >= newest).toBe(true)
   })
 })
+
+describe('eighth review', () => {
+  it('a new version cancelled while it claims the id keeps the old one', async () => {
+    const c = chain()
+    const storage = memoryStorage()
+    await indexer(c, { storage, version: 1 }).run()
+    const ctrl = new AbortController()
+    // Cancel during v2's first write (its claim on the id)
+    const commit = storage.commit.bind(storage)
+    storage.commit = async (...args) => {
+      ctrl.abort()
+      return commit(...args)
+    }
+    const r = await indexer(c, { storage, version: 2 }).run({ signal: ctrl.signal })
+    expect(r.status).toBe('aborted')
+    expect((await indexer(c, { storage, version: 1 }).read()).entries).toHaveLength(4)
+  })
+
+  it('reads the checkpoint and its entries together', async () => {
+    const c = chain()
+    const storage = memoryStorage()
+    const ix = indexer(c, { storage })
+    await ix.run()
+    // A reset that lands between two separate reads would pair a full checkpoint with no entries
+    storage.getEntries = async () => []
+    const saved = await ix.read()
+    expect(saved.entries).toHaveLength(4)
+  })
+
+  it('latestBlock covers entries from a forward scan past the RPC latest block', async () => {
+    const c = chain()
+    const dbName = freshDb()
+    await indexer(c, { dbName }).run() // stored through 29,990
+    c.head = 31_000n
+    c.addTransfer(30_900n, TOKEN, BOB, ALICE, 1n)
+    // A backend behind the load balancer that's behind on eth_blockNumber only
+    const request = c.request.bind(c)
+    c.request = async (method, params) => (method === 'eth_blockNumber' ? '0x7530' : request(method, params)) // 30,000
+    const r = await indexer(c, { dbName }).run()
+    expect(r.entries[0]!.blockNumber).toBe(30_900n)
+    expect(r.latestBlock! >= 30_900n).toBe(true)
+  })
+
+  it("a follower tries its own RPC after the leader's fails", async () => {
+    const bad = chain()
+    bad.delayMs = 5
+    bad.fail('eth_getLogs', { code: -32601, message: 'method not found' })
+    const good = chain()
+    const dbName = freshDb()
+    const [lead, follow] = await Promise.all([
+      indexer(bad, { dbName }).run(),
+      (async () => {
+        await new Promise((r) => setTimeout(r, 1))
+        return indexer(good, { dbName, client: good.client('mock://good') }).run()
+      })(),
+    ])
+    expect(lead.status).toBe('error')
+    expect(follow.status).toBe('done')
+    expect(blocks(follow.entries)).toEqual(ALL)
+  })
+
+  it("a follower doesn't relay a leader's progress for another floor", async () => {
+    const c = chain()
+    c.delayMs = 3
+    const dbName = freshDb()
+    const seen: bigint[] = []
+    await Promise.all([
+      indexer(c, { dbName, floor: 100n, initialChunkSize: 2_000n }).run(),
+      indexer(c, { dbName, floor: 10_000n, initialChunkSize: 2_000n }).run({
+        onProgress: (s) => seen.push(...s.entries.map((e) => e.blockNumber)),
+      }),
+    ])
+    expect(seen.every((b) => b >= 10_000n)).toBe(true)
+  })
+
+  it('reset({ when }) keeps everything when the check fails under the lock', async () => {
+    const c = chain()
+    const ix = indexer(c)
+    await ix.run()
+    await ix.reset({ when: () => false })
+    expect((await ix.read()).entries).toHaveLength(4)
+    await ix.reset({ when: () => true })
+    expect((await ix.read()).status).toBe('idle')
+  })
+})
