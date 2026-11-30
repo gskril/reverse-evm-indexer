@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { classifyLogError, rangeHint } from '../src'
+import { classifyLogError, rangeHint } from '../src/errors'
 
 // Messages seen from public RPCs (eth_getLogs over 1M blocks), November 2026
 const samples: [string, bigint | undefined][] = [

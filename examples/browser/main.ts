@@ -13,18 +13,16 @@ const DEFAULTS: Params = {
   rpcUrl: 'https://rpc.mevblocker.io',
   token: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2', // WETH
   recipient: '0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640', // Uniswap v3 USDC/WETH 0.05% pool
-  // Filled in from the RPC below: about two days back
   fromBlock: '',
 }
 
-// URL query parameters override the defaults (used by the e2e test)
 const query = new URLSearchParams(location.search)
 for (const key of Object.keys(DEFAULTS) as (keyof Params)[]) {
   const input = form.elements.namedItem(key) as HTMLInputElement
   input.value = query.get(key) ?? localStorage.getItem(`example:${key}`) ?? DEFAULTS[key]
 }
 
-// No start block yet: about two days back (12 s blocks), fixed once chosen so later runs resume
+// Default start: about two days back
 const fromBlock = form.elements.namedItem('fromBlock') as HTMLInputElement
 if (!fromBlock.value) {
   const rpcUrl = (form.elements.namedItem('rpcUrl') as HTMLInputElement).value
@@ -66,7 +64,6 @@ worker.onmessage = ({ data: m }: MessageEvent<FromWorker>) => {
         : `${s.status} · ${pct}% · blocks ${s.scannedDownTo ?? '–'} to ${s.finalizedHead ?? '–'}` +
           (s.floor !== undefined ? ` · floor ${s.floor}` : '')
   count.textContent = String(s.entries.length)
-  // The newest 200: a busy address can have tens of thousands
   list.replaceChildren(
     ...s.entries.slice(0, 200).map((e) => {
       const li = document.createElement('li')
@@ -84,6 +81,5 @@ form.addEventListener('submit', (e) => {
 $('stop').addEventListener('click', () => send({ type: 'stop' }))
 $('reset').addEventListener('click', () => send({ type: 'reset', params: params() }))
 
-// Show what's saved right away; scanning waits for Start (unless ?autostart)
 send({ type: 'read', params: params() })
 if (query.has('autostart')) send({ type: 'start', params: params() })

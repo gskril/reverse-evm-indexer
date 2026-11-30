@@ -1,12 +1,9 @@
-// Finding a floor: the block a contract was deployed in, by binary search (about 25 requests on
-// Mainnet). Find it once and keep it; pass the number as `floor`.
 import type { Address, Client } from 'viem'
 import { getBlockNumber, getCode } from 'viem/actions'
 
 /**
- * The block a contract was deployed in: the first block where it has code, searching up to
- * `latest`. No code at `latest` gives `latest + 1` (deployed later, or not a contract). This
- * reads old state, so it needs an RPC that serves it (an archive node).
+ * The first block where `address` has code, by binary search (needs an archive RPC). No code at
+ * `latest` gives `latest + 1`.
  */
 export async function findDeploymentBlock(
   client: Client,

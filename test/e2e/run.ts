@@ -1,11 +1,5 @@
-// End-to-end: the example app in headless Chromium, against a mock JSON-RPC server.
-//
-//   bun test/e2e/run.ts          mock RPC only
-//   bun test/e2e/run.ts --real   also scan a few days of WETH transfers on Mainnet (MEV Blocker)
-//
-// Checks: a full scan, two tabs scanning at once (one scans, one follows, no range fetched
-// twice), a reload showing the saved scan and resuming with only new blocks, and a following
-// tab taking over when the scanning tab closes.
+// The example app in headless Chromium against a mock RPC. `--real` also scans a day of WETH
+// transfers on Mainnet (MEV Blocker).
 import { createServer as createHttpServer } from 'node:http'
 import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -24,8 +18,6 @@ const assert = (ok: unknown, message: string) => {
   if (!ok) throw new Error(`FAILED: ${message}`)
   console.log(`  ✓ ${message}`)
 }
-
-// ---------- mock RPC ----------
 
 const chain = new MockChain({
   head: 200_000n,
@@ -59,8 +51,6 @@ const rpc = createHttpServer(async (req, res) => {
 await new Promise<void>((r) => rpc.listen(0, r))
 const rpcUrl = `http://127.0.0.1:${(rpc.address() as { port: number }).port}`
 
-// ---------- example app ----------
-
 const vite = await createViteServer({
   root: join(import.meta.dirname, '../../examples/browser'),
   logLevel: 'warn',
@@ -72,7 +62,6 @@ const appUrl = vite.resolvedUrls!.local[0]!
 function chromiumPath() {
   if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH
   const dir = join(homedir(), '.cache/ms-playwright')
-  // The headless shell first: it needs fewer system libraries
   const dirs = (existsSync(dir) ? readdirSync(dir) : []).sort((x, y) =>
     x.startsWith('chromium_headless_shell') ? -1 : y.startsWith('chromium_headless_shell') ? 1 : 0,
   )
@@ -82,7 +71,6 @@ function chromiumPath() {
   }
   return undefined
 }
-
 
 const url = (p: Record<string, string>) => `${appUrl}?${new URLSearchParams(p)}`
 const mockParams = { rpcUrl, token: TOKEN, recipient: ALICE, fromBlock: String(FLOOR) }
@@ -114,7 +102,6 @@ try {
   assert(listA.length === expectedBlocks.length, `found ${expectedBlocks.length} transfers`)
   assert(listA[0]!.includes(`block ${expectedBlocks.at(-1)}`), 'newest first, including the tip window')
   assert(JSON.stringify(await items(b)) === JSON.stringify(listA), 'both tabs show the same result')
-  // The follower runs once the lock frees: a quick refresh that re-reads only the tip window
   const saved = chain.ranges.filter(([, y]) => y <= chain.finalized!)
   const keys = saved.map(([x, y]) => `${x}-${y}`)
   assert(new Set(keys).size === keys.length, `no saved range fetched twice (${chain.ranges.length} eth_getLogs)`)
@@ -135,10 +122,28 @@ try {
     `resumed with only new blocks (${chain.ranges.length} eth_getLogs)`,
   )
 
-  console.log('the scanning tab closes')
+  console.log('stop and start again')
   await a.click('#reset')
   await waitStatus(a, ['idle'])
   chain.delayMs = 40
+  chain.ranges = []
+  await a.click('button[type=submit]')
+  await a.waitForFunction(() => Number(document.getElementById('count')?.textContent) >= 2)
+  await a.click('#stop')
+  await waitStatus(a, ['aborted'])
+  const before = chain.ranges.length
+  await a.click('button[type=submit]')
+  await waitStatus(a, ['done'])
+  assert((await items(a)).length === expectedBlocks.length, 'finishes the scan')
+  const resumed = chain.ranges.slice(before).filter(([, y]) => y <= chain.finalized!)
+  const fetched = new Set(chain.ranges.slice(0, before).map(([x, y]) => `${x}-${y}`))
+  const again = resumed.filter(([x, y]) => fetched.has(`${x}-${y}`))
+  // The chunk in flight when it stopped wasn't saved
+  assert(again.length <= 1, `resumes without fetching saved ranges again (${again.length} refetched)`)
+
+  console.log('the scanning tab closes')
+  await a.click('#reset')
+  await waitStatus(a, ['idle'])
   await a.click('button[type=submit]')
   await waitStatus(a, ['scanning'])
   const c = await context.newPage()
@@ -158,8 +163,7 @@ try {
     const real = {
       rpcUrl: 'https://rpc.mevblocker.io',
       token: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2' as Address,
-      recipient: '0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640' as Address, // Uniswap v3 USDC/WETH 0.05%
-      // Explicit: the mock run left its start block in this context's localStorage
+      recipient: '0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640' as Address,
       fromBlock: String(BigInt(await (await fetch('https://rpc.mevblocker.io', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

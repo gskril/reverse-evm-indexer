@@ -1,23 +1,27 @@
+// What the browser e2e (test/e2e/run.ts) doesn't reach: RPC failures, finality, floors,
+// versions, stopWhen and the races between tabs.
 import 'fake-indexeddb/auto'
 
 import { type Address, getAddress } from 'viem'
 import { describe, expect, it } from 'vitest'
 
-import { type Entry, createReverseIndexer, findDeploymentBlock } from '../src'
-import { MockChain, createdEvent, timestampOf, transferEvent } from './mock-chain'
+import { type Entry, createReverseIndexer, findDeploymentBlock, memoryStorage } from '../src'
+import { MockChain, timestampOf, transferEvent } from './mock-chain'
 
 const TOKEN = getAddress('0x1111111111111111111111111111111111111111')
 const ALICE = getAddress('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
 const BOB = getAddress('0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+const ALL = [25_000n, 15_000n, 1_500n, 150n]
 
 let dbCounter = 0
 const freshDb = () => `test-${++dbCounter}`
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** A chain with transfers to Alice at blocks 150, 1_500, 15_000 and 25_000 (the tip window is 29_991+). */
-function chain(o: Partial<ConstructorParameters<typeof MockChain>[0]> = {}) {
-  const c = new MockChain({ head: 30_000n, ...o })
-  for (const b of [150n, 1_500n, 15_000n, 25_000n]) c.addTransfer(b, TOKEN, BOB, ALICE, b)
-  c.addTransfer(20_000n, TOKEN, ALICE, BOB, 1n) // not to Alice
+// Finalized is 10 behind the head, so the tip window is 29,991–30,000
+function chain(head = 30_000n, o: Partial<ConstructorParameters<typeof MockChain>[0]> = {}) {
+  const c = new MockChain({ head, ...o })
+  for (const b of ALL) if (b <= head) c.addTransfer(b, TOKEN, BOB, ALICE, b)
+  c.addTransfer(20_000n, TOKEN, ALICE, BOB, 1n)
   return c
 }
 
@@ -29,7 +33,7 @@ function indexer(c: MockChain, o: Record<string, unknown> = {}) {
     event: transferEvent,
     args: { to: ALICE },
     floor: 100n,
-    map: (log) => ({ value: log.args.value! }),
+    map: (log) => ({ value: log.args.value! }) as unknown,
     dbName: freshDb(),
     initialChunkSize: 10_000n,
     ...o,
@@ -38,286 +42,289 @@ function indexer(c: MockChain, o: Record<string, unknown> = {}) {
 
 const blocks = (entries: readonly Entry<unknown>[]) => entries.map((e) => e.blockNumber)
 
-describe('scan', () => {
-  it('finds every entry newest first, saves it, and resumes with only new blocks', async () => {
-    const c = chain()
-    const ix = indexer(c)
-    const progress: number[] = []
-    const result = await ix.run({ onProgress: (s) => progress.push(s.progress) })
-    expect(result.status).toBe('done')
-    expect(result.complete).toBe(true)
-    expect(result.progress).toBe(1)
-    expect(blocks(result.entries)).toEqual([25_000n, 15_000n, 1_500n, 150n])
-    expect(result.entries[0]!.value).toEqual({ value: 25_000n })
-    expect(result.finalizedHead).toBe(29_990n)
-    expect(result.scannedDownTo).toBe(100n)
-    // progress only grows
-    expect(progress).toEqual([...progress].sort((a, b) => a - b))
-
-    const saved = await ix.read()
-    expect(saved.status).toBe('saved')
-    expect(blocks(saved.entries)).toEqual(blocks(result.entries))
-
-    // New blocks: a second run scans forward only, plus the tip
-    c.head = 31_000n
-    c.addTransfer(30_500n, TOKEN, BOB, ALICE, 7n)
-    c.ranges = []
-    const again = await ix.run()
-    expect(blocks(again.entries)).toEqual([30_500n, 25_000n, 15_000n, 1_500n, 150n])
-    expect(c.ranges).toEqual([
-      [29_991n, 30_990n],
-      [30_991n, 31_000n],
-    ])
-  })
-
-  it('keeps the tip window out of storage', async () => {
-    const c = chain()
-    c.addTransfer(29_995n, TOKEN, BOB, ALICE, 1n)
-    const ix = indexer(c)
-    const result = await ix.run()
-    expect(result.entries[0]!.blockNumber).toBe(29_995n)
-    const saved = await ix.read()
-    expect(saved.entries[0]!.blockNumber).toBe(25_000n)
-  })
-
-  it('stays behind the tip when the RPC has no finalized tag', async () => {
-    const c = chain({ finalityDepth: undefined })
-    const result = await indexer(c).run()
-    expect(result.finalizedHead).toBe(30_000n - 96n)
-    expect(result.complete).toBe(true)
-  })
-
-  it('shrinks the chunk tenfold on a range error and remembers it for that RPC', async () => {
-    const c = chain({ maxRange: 1_000n })
+describe('RPC failures', () => {
+  it('shrinks the chunk tenfold, or to the hint, and remembers it per RPC', async () => {
+    const c = chain(30_000n, { maxRange: 1_000n })
     const opts = { initialChunkSize: 1_000_000n, dbName: freshDb() }
-    const result = await indexer(c, opts).run()
-    expect(result.status).toBe('done')
-    expect(blocks(result.entries)).toEqual([25_000n, 15_000n, 1_500n, 150n])
-    // After the tip window (10 blocks): 29,891 blocks down to the floor, then 10k, then 1k
-    const sizes = c.ranges.map(([a, b]) => b - a + 1n)
-    expect(sizes.slice(0, 4)).toEqual([10n, 29_891n, 10_000n, 1_000n])
+    expect(blocks((await indexer(c, opts).run()).entries)).toEqual(ALL)
+    // The tip (10 blocks), then 29,891 down to the floor, then 10k, then 1k
+    expect(c.ranges.slice(0, 4).map(([a, b]) => b - a + 1n)).toEqual([10n, 29_891n, 10_000n, 1_000n])
 
-    // Same RPC: starts at the learned size
     c.head = 35_000n
     c.ranges = []
     await indexer(c, opts).run()
     expect(c.ranges[0]).toEqual([29_991n, 30_990n])
 
-    // Another RPC: starts over
     c.head = 40_000n
     c.ranges = []
     await indexer(c, { ...opts, client: c.client('https://other') }).run()
     expect(c.ranges[0]).toEqual([34_991n, 39_990n])
+
+    const hinted = chain(30_000n, { maxRange: 2_000n, rangeMessage: 'block range greater than {n} max' })
+    await indexer(hinted, { initialChunkSize: 1_000_000n }).run()
+    expect(hinted.ranges.slice(0, 3).map(([a, b]) => b - a + 1n)).toEqual([10n, 29_891n, 2_000n])
   })
 
-  it("uses the RPC's hinted range", async () => {
-    const c = chain({ maxRange: 2_000n, rangeMessage: 'block range greater than {n} max' })
-    await indexer(c, { initialChunkSize: 1_000_000n }).run()
-    expect(c.ranges.map(([a, b]) => b - a + 1n).slice(0, 3)).toEqual([10n, 29_891n, 2_000n])
-  })
-
-  it('reports a refusal as an error, keeps what was saved, and resumes', async () => {
+  it('reports a refusal, keeps what was saved, and resumes', async () => {
     const c = chain()
     const ix = indexer(c)
-    // forward has nothing to do on a first scan; tip ok; backward: one chunk, then refused
-    c.fail('eth_getLogs', ...[]) // none yet
-    const realRequest = c.request.bind(c)
+    const request = c.request.bind(c)
     let n = 0
     c.request = async (method, params) => {
-      if (method === 'eth_getLogs' && ++n === 3)
-        throw { code: -32000, message: 'missing trie node: state is pruned' }
-      return realRequest(method, params)
+      if (method === 'eth_getLogs' && ++n === 3) throw { code: -32000, message: 'missing trie node: state is pruned' }
+      return request(method, params)
     }
     const failed = await ix.run()
-    expect(failed.status).toBe('error')
     expect(failed.error).toMatch(/doesn't serve historical logs/)
     expect(blocks(failed.entries)).toEqual([25_000n])
-    c.request = realRequest
-    const resumed = await ix.run()
-    expect(resumed.status).toBe('done')
-    expect(blocks(resumed.entries)).toEqual([25_000n, 15_000n, 1_500n, 150n])
+    c.request = request
+    expect(blocks((await ix.run()).entries)).toEqual(ALL)
   })
 
-  it('retries temporary errors', async () => {
+  it('retries temporary errors, including on the finalized tag', async () => {
     const c = chain()
     c.fail('eth_getLogs', { code: 429, message: 'Too many requests' })
-    const result = await indexer(c).run()
-    expect(result.status).toBe('done')
-    expect(result.entries).toHaveLength(4)
+    c.fail(
+      'eth_getBlockByNumber',
+      { status: 502, message: 'HTTP request failed. Request body: {"params":["finalized",false]}' },
+      { code: -32000, message: 'Finalized block tag temporarily not supported while syncing' },
+    )
+    const r = await indexer(c, { retries: 3 }).run()
+    expect(r.status).toBe('done')
+    expect(r.finalizedHead).toBe(29_990n)
+    expect(r.entries).toHaveLength(4)
   })
 
-  it('stops the backward scan when stopWhen matches', async () => {
-    const c = new MockChain({ head: 30_000n })
-    c.addCreated(12_000n, TOKEN, ALICE)
-    c.addTransfer(15_000n, TOKEN, BOB, ALICE, 1n)
-    c.addTransfer(5_000n, TOKEN, BOB, ALICE, 1n) // before creation: never reached
-    const ix = createReverseIndexer({
-      id: 'test:all',
-      client: c.client(),
-      address: TOKEN,
-      floor: 0n,
-      dbName: freshDb(),
-      initialChunkSize: 5_000n,
-      map: (log) => ({ topic0: log.topics[0]! }),
-      stopWhen: (e) => e.blockNumber === 12_000n,
-    })
-    const result = await ix.run()
-    expect(result.complete).toBe(true)
-    expect(blocks(result.entries)).toEqual([15_000n, 12_000n])
-    expect(result.scannedDownTo).toBeGreaterThan(5_000n)
-    expect((await ix.read()).complete).toBe(true)
-    void createdEvent
-  })
-
-  it('resumes after an abort', async () => {
+  it('falls back to the depth only when the RPC rejects the finalized tag', async () => {
     const c = chain()
-    c.delayMs = 20
-    const ix = indexer(c, { initialChunkSize: 1_000n })
-    const ctrl = new AbortController()
-    const seen: bigint[] = []
-    const aborted = await ix.run({
-      signal: ctrl.signal,
-      onProgress: (s) => {
-        if (s.scannedDownTo !== undefined) seen.push(s.scannedDownTo)
-        if (s.scannedDownTo !== undefined && s.scannedDownTo < 20_000n) ctrl.abort()
-      },
+    c.fail('eth_getBlockByNumber', { code: -32602, message: 'invalid block tag "finalized"' })
+    const t0 = Date.now()
+    expect((await indexer(c).run()).finalizedHead).toBe(30_000n - 96n)
+    expect(Date.now() - t0).toBeLessThan(900)
+
+    const other = chain()
+    other.fail('eth_getBlockByNumber', { code: -32000, message: 'Requested API key is not supported' })
+    const r = await indexer(other, { retries: 2 }).run()
+    expect(r.status).toBe('error')
+    expect(r.finalizedHead).toBeUndefined()
+  })
+
+  it("doesn't scan blocks a lagging RPC can't serve", async () => {
+    const c = chain()
+    const dbName = freshDb()
+    c.fail('eth_getLogs', { code: -32601, message: 'method not found' })
+    expect((await indexer(c, { dbName }).run()).finalizedHead).toBe(29_990n)
+    const lagging = await indexer(c, { dbName, client: chain(25_000n).client('mock://behind') }).run()
+    expect(lagging.error).toMatch(/behind/)
+    expect(lagging.scannedDownTo).toBe(29_991n)
+    expect(lagging.latestBlock).toBe(29_990n)
+    expect(blocks((await indexer(c, { dbName }).run()).entries)).toEqual(ALL)
+  })
+
+  it('counts a log the RPC returns twice once', async () => {
+    const c = chain()
+    c.logs.push({ ...c.logs[0]! })
+    expect((await indexer(c).run()).entries).toHaveLength(4)
+  })
+
+  it('saves nothing of a chunk that fails to save', async () => {
+    const ix = indexer(chain(), {
+      initialChunkSize: 30_000n,
+      map: (log: { args: { value?: bigint } }) =>
+        log.args.value === 1_500n ? { bad: () => 1 } : { value: log.args.value },
     })
-    expect(aborted.status).toBe('aborted')
-    expect(aborted.complete).toBe(false)
+    expect((await ix.run()).status).toBe('error')
     const saved = await ix.read()
-    expect(saved.scannedDownTo).toBeLessThan(20_000n)
-    c.ranges = []
-    const resumed = await ix.run()
-    expect(resumed.status).toBe('done')
-    expect(blocks(resumed.entries)).toEqual([25_000n, 15_000n, 1_500n, 150n])
-    // The backward part starts where the aborted one stopped
-    const backward = c.ranges.filter(([, to]) => to < 29_990n)
-    expect(backward[0]![1]).toBe(saved.scannedDownTo! - 1n)
+    expect(saved.entries).toEqual([])
+    expect(saved.scannedDownTo).toBe(29_991n)
+  })
+})
+
+describe('options', () => {
+  it('stopWhen ends the backward scan, but a match in the tip only skips this run', async () => {
+    const c = chain()
+    const stopWhen = (e: Entry<unknown>) => e.blockNumber === 15_000n
+    const ix = indexer(c, { stopWhen })
+    const r = await ix.run()
+    expect(r.complete).toBe(true)
+    expect(blocks(r.entries)).toEqual([25_000n, 15_000n])
+    expect((await ix.read()).complete).toBe(true)
+
+    const t = chain()
+    t.addTransfer(29_995n, TOKEN, BOB, ALICE, 1n)
+    const tip = await indexer(t, { stopWhen: (e: Entry<unknown>) => e.blockNumber === 29_995n }).run()
+    expect(tip.complete).toBe(false)
+    expect(blocks(tip.entries)).toEqual([29_995n])
   })
 
   it('adds timestamps from logs or block headers', async () => {
-    const withLogTs = chain({ logTimestamps: true })
-    const a = await indexer(withLogTs).run()
-    expect(a.entries[0]!.timestamp).toBe(timestampOf(25_000n))
-    expect(withLogTs.calls.eth_getBlockByNumber).toBe(1) // the finalized tag only
-
-    const without = chain()
-    const b = await indexer(without, { timestamps: true }).run()
-    expect(b.entries.map((e) => e.timestamp)).toEqual(
-      [25_000n, 15_000n, 1_500n, 150n].map(timestampOf),
-    )
+    const withLogTs = chain(30_000n, { logTimestamps: true })
+    expect((await indexer(withLogTs).run()).entries[0]!.timestamp).toBe(timestampOf(25_000n))
+    expect(withLogTs.calls.eth_getBlockByNumber).toBe(1)
+    const b = await indexer(chain(), { timestamps: true }).run()
+    expect(b.entries.map((e) => e.timestamp)).toEqual(ALL.map(timestampOf))
   })
 })
 
 describe('floors', () => {
-  it('findDeploymentBlock finds a floor for a contract', async () => {
+  it('findDeploymentBlock finds a floor', async () => {
     const c = chain()
     c.code.set(TOKEN.toLowerCase() as Address, 1_234n)
     const floor = await findDeploymentBlock(c.client(), TOKEN)
     expect(floor).toBe(1_234n)
-    const result = await indexer(c, { floor }).run()
-    expect(blocks(result.entries)).toEqual([25_000n, 15_000n, 1_500n])
+    expect(blocks((await indexer(c, { floor }).run()).entries)).toEqual([25_000n, 15_000n, 1_500n])
   })
 
-  it('scans further when the floor moves down', async () => {
+  it('a raised floor hides what is below it; lowering it again fills the gap', async () => {
     const c = chain()
     const dbName = freshDb()
-    await indexer(c, { dbName, floor: 10_000n }).run()
-    const lower = await indexer(c, { dbName, floor: 1_000n }).run()
-    expect(blocks(lower.entries)).toEqual([25_000n, 15_000n, 1_500n])
+    const stopWhen = (e: Entry<unknown>) => e.blockNumber === 25_000n
+    await indexer(c, { dbName, floor: 20_000n, stopWhen }).run()
+    c.head = 50_000n
+    c.addTransfer(35_000n, TOKEN, BOB, ALICE, 1n)
+    c.addTransfer(45_000n, TOKEN, BOB, ALICE, 1n)
+    expect(blocks((await indexer(c, { dbName, floor: 40_000n, stopWhen }).run()).entries)).toEqual([45_000n])
+    const lowered = await indexer(c, { dbName, floor: 100n, stopWhen }).run()
+    expect(blocks(lowered.entries)).toEqual([45_000n, 35_000n, 25_000n])
+    expect(lowered.complete).toBe(true)
+  })
+
+  it('applies a floor above the finalized head to the tip', async () => {
+    const c = chain()
+    const ix = indexer(c, { floor: 30_500n })
+    expect((await ix.run()).complete).toBe(true)
+    c.head = 31_000n
+    c.addTransfer(30_200n, TOKEN, BOB, ALICE, 1n)
+    c.addTransfer(30_700n, TOKEN, BOB, ALICE, 1n)
+    expect(blocks((await ix.run()).entries)).toEqual([30_700n])
   })
 })
 
-describe('versions', () => {
-  it('re-indexes a new version and deletes the old one when it starts', async () => {
+describe('versions and reset', () => {
+  it('a new version replaces the old one as it starts; the old one then refuses to run', async () => {
     const c = chain()
     const dbName = freshDb()
     const v1 = indexer(c, { dbName, version: 1 })
     await v1.run()
-
     const v2 = indexer(c, {
       dbName,
       version: 2,
       map: (log: { args: { value?: bigint } }) => ({ doubled: log.args.value! * 2n }),
     })
-    expect((await v2.read()).status).toBe('idle')
-
-    // Even an interrupted run replaces v1: only one copy is kept
     c.fail('eth_getLogs', { code: -32601, message: 'method not found' })
-    const partial = await v2.run()
-    expect(partial.status).toBe('error')
+    expect((await v2.run()).status).toBe('error')
     expect((await v1.read()).status).toBe('idle')
-
     const done = await v2.run()
-    expect(done.complete).toBe(true)
     expect(done.entries[0]!.value).toEqual({ doubled: 50_000n })
+    expect((await v1.run()).error).toMatch(/newer version/)
   })
 
-  it('reset deletes every version', async () => {
+  it('reset waits for a running scan, and keeps everything when `when` says no', async () => {
     const c = chain()
-    const dbName = freshDb()
-    const ix = indexer(c, { dbName })
-    await ix.run()
+    c.delayMs = 5
+    const ix = indexer(c, { storage: memoryStorage() })
+    const running = ix.run()
+    await wait(2)
+    await ix.reset({ when: () => false })
+    expect((await running).status).toBe('done')
+    expect((await ix.read()).entries).toHaveLength(4)
     await ix.reset()
     expect((await ix.read()).status).toBe('idle')
   })
 })
 
-describe('one scan at a time', () => {
-  it('runs one scan when two start together; the other follows it', async () => {
+describe('tabs', () => {
+  const lockOf = (key: string) => `reverse-evm-indexer:${key}:test:transfers`
+  function holdLock(name: string) {
+    let release!: () => void
+    const held = new Promise<void>((r) => (release = r))
+    const acquired = new Promise<void>((ready) =>
+      navigator.locks.request(name, async () => {
+        ready()
+        await held
+      }),
+    )
+    return { acquired, release }
+  }
+
+  it('shouldRun is asked again when a follower takes over', async () => {
     const c = chain()
     c.delayMs = 5
     const dbName = freshDb()
-    const a = indexer(c, { dbName, initialChunkSize: 2_000n })
-    const b = indexer(c, { dbName, initialChunkSize: 2_000n })
-    const statusesB: string[] = []
-    const [ra, rb] = await Promise.all([
-      a.run(),
-      b.run({ onProgress: (s) => statusesB.push(s.status) }),
+    expect((await indexer(c).run({ shouldRun: () => false })).status).toBe('aborted')
+    expect(c.calls.eth_getLogs ?? 0).toBe(0)
+
+    const ctrl = new AbortController()
+    const leader = indexer(c, { dbName }).run({ signal: ctrl.signal })
+    await wait(10)
+    let on = true
+    const follower = indexer(c, { dbName }).run({ shouldRun: () => on })
+    await wait(10)
+    on = false
+    ctrl.abort()
+    await leader
+    const calls = c.calls.eth_getLogs
+    expect((await follower).status).toBe('aborted')
+    expect(c.calls.eth_getLogs).toBe(calls)
+  })
+
+  it("a follower runs its own scan after a leader with another floor, or one that failed", async () => {
+    const c = chain()
+    c.delayMs = 3
+    const dbName = freshDb()
+    const [high, low] = await Promise.all([
+      indexer(c, { dbName, floor: 10_000n, initialChunkSize: 2_000n }).run(),
+      indexer(c, { dbName, floor: 100n, initialChunkSize: 2_000n }).run(),
     ])
-    expect(ra.status).toBe('done')
-    expect(rb.status).toBe('done')
-    expect(blocks(rb.entries)).toEqual(blocks(ra.entries))
-    expect(statusesB[0]).toBe('following')
-    // One scan's worth of requests below the tip: no saved range fetched twice. (A follower
-    // that misses the leader's last message refreshes, which re-reads only the tip window.)
-    const keys = c.ranges.filter(([, y]) => y <= 29_990n).map(([x, y]) => `${x}-${y}`)
-    expect(new Set(keys).size).toBe(keys.length)
+    expect(blocks(high.entries)).toEqual([25_000n, 15_000n])
+    expect(blocks(low.entries)).toEqual(ALL)
+
+    const bad = chain()
+    bad.delayMs = 5
+    bad.fail('eth_getLogs', { code: -32601, message: 'method not found' })
+    const good = chain()
+    const db2 = freshDb()
+    const [lead, follow] = await Promise.all([
+      indexer(bad, { dbName: db2 }).run(),
+      wait(1).then(() => indexer(good, { dbName: db2, client: good.client('mock://good') }).run()),
+    ])
+    expect(lead.status).toBe('error')
+    expect(blocks(follow.entries)).toEqual(ALL)
   })
 
-  it('takes over when the scan it follows is aborted', async () => {
+  it("a follower that takes over doesn't report 'following' afterwards", async () => {
     const c = chain()
     c.delayMs = 5
-    const dbName = freshDb()
-    const a = indexer(c, { dbName, initialChunkSize: 1_000n })
-    const b = indexer(c, { dbName, initialChunkSize: 1_000n })
-    const ctrl = new AbortController()
-    const pa = a.run({
-      signal: ctrl.signal,
-      onProgress: (s) => {
-        if (s.scannedDownTo !== undefined && s.scannedDownTo < 25_000n) ctrl.abort()
-      },
+    const storage = memoryStorage()
+    const getScan = storage.getScan.bind(storage)
+    storage.getScan = async (ns) => {
+      await wait(50)
+      return getScan(ns)
+    }
+    const other = holdLock(lockOf(storage.key))
+    await other.acquired
+    const statuses: string[] = []
+    const run = indexer(c, { storage, initialChunkSize: 1_000n }).run({
+      onProgress: (s) => statuses.push(s.status),
     })
-    await new Promise((r) => setTimeout(r, 1))
-    const pb = b.run()
-    const [ra, rb] = await Promise.all([pa, pb])
-    expect(ra.status).toBe('aborted')
-    expect(rb.status).toBe('done')
-    expect(blocks(rb.entries)).toEqual([25_000n, 15_000n, 1_500n, 150n])
+    setTimeout(other.release, 5)
+    expect((await run).status).toBe('done')
+    expect(statuses.slice(statuses.indexOf('scanning'))).not.toContain('following')
   })
 
-  it('a follower can be aborted without stopping the leader', async () => {
+  it('an aborted follower that took over resolves once its scan has stopped', async () => {
     const c = chain()
     c.delayMs = 5
-    const dbName = freshDb()
-    const a = indexer(c, { dbName, initialChunkSize: 2_000n })
-    const b = indexer(c, { dbName, initialChunkSize: 2_000n })
-    const pa = a.run()
-    await new Promise((r) => setTimeout(r, 1))
+    const storage = memoryStorage()
+    const other = holdLock(lockOf(storage.key))
+    await other.acquired
     const ctrl = new AbortController()
-    const pb = b.run({ signal: ctrl.signal })
-    setTimeout(() => ctrl.abort(), 20)
-    expect((await pb).status).toBe('aborted')
-    expect((await pa).status).toBe('done')
+    const run = indexer(c, { storage, initialChunkSize: 1_000n }).run({
+      signal: ctrl.signal,
+      onProgress: (s) => s.status === 'scanning' && ctrl.abort(),
+    })
+    other.release()
+    expect((await run).status).toBe('aborted')
+    expect(await navigator.locks.request(lockOf(storage.key), { ifAvailable: true }, (l) => !!l)).toBe(true)
   })
 })

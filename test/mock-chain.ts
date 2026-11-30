@@ -1,5 +1,3 @@
-// An in-memory chain behind a viem custom transport: blocks, logs, contract code, an RPC range
-// limit, and injected failures. Also served over HTTP for the browser e2e test.
 import {
   type Address,
   type Hex,
@@ -15,9 +13,8 @@ import {
 export const transferEvent = parseAbiItem(
   'event Transfer(address indexed from, address indexed to, uint256 value)',
 )
-export const createdEvent = parseAbiItem('event Created(address indexed by)')
 
-export interface MockLog {
+interface MockLog {
   block: bigint
   logIndex: number
   address: Address
@@ -25,22 +22,17 @@ export interface MockLog {
   data: Hex
 }
 
-export interface RpcFailure {
+interface RpcFailure {
   code?: number
-  /** An HTTP status, as from a failed fetch. */
   status?: number
   message: string
 }
 
-export interface MockChainOptions {
+interface MockChainOptions {
   head: bigint
-  /** How far finalized trails the head. `undefined` means no finalized tag. */
   finalityDepth?: bigint | undefined
-  /** Largest eth_getLogs range served. */
   maxRange?: bigint
-  /** The error for a range over maxRange. `{n}` is replaced with maxRange. */
   rangeMessage?: string
-  /** Put blockTimestamp in each log, as some nodes do. */
   logTimestamps?: boolean
 }
 
@@ -56,13 +48,9 @@ export class MockChain {
   logTimestamps: boolean
   logs: MockLog[] = []
   code = new Map<Address, bigint>()
-  /** Calls by method. */
   calls: Record<string, number> = {}
-  /** eth_getLogs ranges, in call order. */
   ranges: [bigint, bigint][] = []
-  /** Failures queued per method, used in order. */
   failures: Record<string, RpcFailure[]> = {}
-  /** Delay each eth_getLogs by this many ms. */
   delayMs = 0
 
   constructor(o: MockChainOptions) {
@@ -86,17 +74,6 @@ export class MockChain {
       address,
       topics: encodeEventTopics({ abi: [transferEvent], args: { from, to } }) as Hex[],
       data: encodeAbiParameters([{ type: 'uint256' }], [value]),
-    })
-  }
-
-  addCreated(block: bigint, address: Address, by: Address) {
-    const logIndex = this.logs.filter((l) => l.block === block).length
-    this.logs.push({
-      block,
-      logIndex,
-      address,
-      topics: encodeEventTopics({ abi: [createdEvent], args: { by } }) as Hex[],
-      data: '0x',
     })
   }
 
@@ -135,7 +112,6 @@ export class MockChain {
     return BigInt(tag)
   }
 
-  /** Returns a JSON-RPC result, or throws `{ code, message }`. */
   async request(method: string, params: unknown[] = []): Promise<unknown> {
     this.calls[method] = (this.calls[method] ?? 0) + 1
     const failure = this.failures[method]?.shift()
@@ -208,7 +184,6 @@ export class MockChain {
       { retryCount: 0 },
     )
     const client = createClient({ transport })
-    // custom transports have no URL; give one so the chunk size is keyed like an http client's
     ;(client.transport as { url?: string }).url = url
     return client
   }

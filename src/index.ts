@@ -1,6 +1,6 @@
 export {
   createReverseIndexer,
-  ReverseIndexer,
+  type ReverseIndexer,
   type Entry,
   type IndexedLog,
   type ReverseIndexerOptions,
@@ -8,14 +8,6 @@ export {
   type ScanStatus,
   type Snapshot,
 } from './indexer'
-/** For tests: pass as `storage` to keep a scan in memory. */
 export { memoryStorage } from './storage'
 export { findDeploymentBlock } from './blocks'
-export {
-  classifyLogError,
-  errorInfo,
-  rangeHint,
-  shortMessage,
-  type ErrorInfo,
-  type LogErrorKind,
-} from './errors'
+export { classifyLogError, errorInfo, shortMessage, type ErrorInfo } from './errors'

@@ -1,6 +1,4 @@
-// Runs the scan off the main thread: timers in a dedicated worker aren't throttled like a
-// background tab's, so a long scan keeps going. The library's lock makes sure only one tab
-// scans; the others follow it.
+// In a worker, so a background tab's timer throttling doesn't slow the scan.
 import { http, createPublicClient, getAddress, parseAbiItem } from 'viem'
 
 import { type Snapshot, createReverseIndexer } from '../../src'
@@ -11,7 +9,6 @@ export interface Params {
   rpcUrl: string
   token: string
   recipient: string
-  /** Nothing older is scanned. */
   fromBlock: string
 }
 
@@ -35,7 +32,6 @@ function indexerFor(p: Params) {
   const recipient = getAddress(p.recipient)
   const client = createPublicClient({ transport: http(p.rpcUrl, { retryCount: 0, timeout: 30_000 }) })
   return createReverseIndexer({
-    // One stored scan per (chain, token, recipient)
     id: `example:transfers:1:${token}:${recipient}`,
     version: 1,
     client,

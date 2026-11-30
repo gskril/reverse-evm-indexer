@@ -1,43 +1,27 @@
-// Storage. The indexer talks to a `ScanStorage`; the default keeps everything in one IndexedDB
-// database per origin:
-//
-//   checkpoints  { ns, id, format, version, ... }   key: ns            index: id
-//   entries      { ns, block, logIndex, ... }       key: [ns, block, logIndex]
-//
-// `ns` is the scan's id plus its version and the library's storage format, so a version bump
-// starts a new namespace, and the old ones are deleted when it starts.
+// One IndexedDB database: `checkpoints` keyed by ns (indexed by id), `entries` keyed by
+// [ns, block, logIndex]. `ns` is id + version + FORMAT, so a bump starts a fresh namespace.
 import type { Hex } from 'viem'
 
-/**
- * Bumped when the IndexedDB layout changes. Opening an older database drops every store and
- * recreates them, so all scans re-index from scratch.
- */
+/** Opening an older database drops every store: all scans re-index. */
 export const DB_VERSION = 2
-/** Part of every namespace: bumped when the library's scan semantics change. */
 export const FORMAT = 3
+
+export interface StoredRange {
+  readonly head: string
+  /** `head + 1` until anything below the head is scanned. */
+  readonly down: string
+  readonly stopped?: boolean
+}
 
 export interface StoredCheckpoint {
   readonly ns: string
   readonly id: string
   readonly format: number
   readonly version: number
-  /** The working chunk size only holds for the RPC it was learned from. */
   readonly rpcKey: string
   readonly chunkSize: string
-  /** The floor the stored range was scanned against. */
-  readonly floor?: string
-  /** What's stored. Absent until a run learns the finalized block. */
   readonly range?: StoredRange
-  /** Increases with every write; commits compare it to catch a concurrent writer. */
   readonly updatedAt: number
-}
-
-/** Every block from `down` to `head` is stored; `down` is `head + 1` before any is. */
-export interface StoredRange {
-  readonly head: string
-  readonly down: string
-  /** `stopWhen` matched an entry in the range: nothing older is needed. */
-  readonly stopped?: boolean
 }
 
 export interface StoredEntry {
@@ -47,62 +31,35 @@ export interface StoredEntry {
   readonly transactionHash: Hex
   readonly blockHash?: Hex
   readonly timestamp?: bigint
-  /** Whatever `map` returned. */
   readonly value: unknown
 }
 
-/** Thrown by `commit` when the stored checkpoint isn't the one the writer last saw. */
 export class ConflictError extends Error {
   override name = 'ConflictError'
 }
 
-/** Where scans are kept: IndexedDB, or `memoryStorage` in tests. Internal. */
 export interface ScanStorage {
-  /**
-   * Identifies the underlying store across tabs and workers. Scans with the same id coordinate
-   * (one lock, one channel) only when their storages share a key. Default `custom`.
-   */
-  readonly key?: string
-  getCheckpoint(ns: string): Promise<StoredCheckpoint | undefined>
-  /** Every checkpoint for an id, across versions. */
+  /** Scans coordinate (one lock, one channel) only when their storages share a key. */
+  readonly key: string
   listCheckpoints(id: string): Promise<StoredCheckpoint[]>
-  /** A namespace's entries, in any order. */
-  getEntries(ns: string): Promise<StoredEntry[]>
-  /** A namespace's checkpoint and entries, read in one transaction. */
   getScan(ns: string): Promise<{ checkpoint?: StoredCheckpoint; entries: StoredEntry[] }>
   /**
-   * Writes the entries and the checkpoint in one transaction: all or nothing. Rejects with a
-   * `ConflictError`, writing nothing, if, inside that transaction:
-   * - the stored checkpoint's `updatedAt` isn't `expected` (`undefined`: none stored), or
-   * - a checkpoint of the same id is newer (`isNewerScan`).
+   * All or nothing. Throws `ConflictError` if the stored checkpoint's `updatedAt` isn't
+   * `expected`, or a newer version of the id exists. Deletes `replaces` in the same transaction.
    */
   commit(
     checkpoint: StoredCheckpoint,
     entries: readonly StoredEntry[],
     expected: number | undefined,
-    /** Namespaces deleted in the same transaction (the versions this one replaces). */
     replaces?: readonly string[],
   ): Promise<void>
-  /** Deletes the checkpoints and entries of these namespaces, in one transaction. */
   deleteNamespaces(namespaces: readonly string[]): Promise<void>
 }
 
 export const namespace = (id: string, version: number) => `${id}\u0000v${version}\u0000f${FORMAT}`
 
-/**
- * Whether checkpoint `a` belongs to a newer scan of the same id than `b`: by storage format,
- * then version. Checkpoints without a numeric format and version (from before 0.1) are oldest.
- */
-export function isNewerScan(
-  a: Pick<StoredCheckpoint, 'format' | 'version'>,
-  b: Pick<StoredCheckpoint, 'format' | 'version'>,
-): boolean {
-  const fa = typeof a.format === 'number' ? a.format : 0
-  const fb = typeof b.format === 'number' ? b.format : 0
-  const va = typeof a.version === 'number' ? a.version : 0
-  const vb = typeof b.version === 'number' ? b.version : 0
-  return fa !== fb ? fa > fb : va > vb
-}
+export const isNewerScan = (a: StoredCheckpoint, b: StoredCheckpoint) =>
+  a.format !== b.format ? a.format > b.format : a.version > b.version
 
 const conflict = (
   checkpoint: StoredCheckpoint,
@@ -115,8 +72,6 @@ const conflict = (
     : sameId.some((c) => isNewerScan(c, checkpoint))
       ? 'A newer version of this scan exists'
       : undefined
-
-// ---------- IndexedDB ----------
 
 const CHECKPOINTS = 'checkpoints'
 const ENTRIES = 'entries'
@@ -136,33 +91,26 @@ const done = (tx: IDBTransaction) =>
 
 const nsRange = (ns: string) => IDBKeyRange.bound([ns, -Infinity, -Infinity], [ns, Infinity, Infinity])
 
-/** The default storage: one IndexedDB database (default name `reverse-evm-indexer`). */
-export function indexedDBStorage(
-  opts: { name?: string; indexedDB?: IDBFactory } = {},
-): ScanStorage {
-  const name = opts.name ?? 'reverse-evm-indexer'
+export function indexedDBStorage(name = 'reverse-evm-indexer'): ScanStorage {
   let connection: Promise<IDBDatabase> | undefined
 
   const db = () => {
     connection ??= new Promise<IDBDatabase>((resolve, reject) => {
-      const factory = opts.indexedDB ?? globalThis.indexedDB
-      if (!factory) return reject(new Error('IndexedDB is not available in this environment'))
-      const open = factory.open(name, DB_VERSION)
+      if (!globalThis.indexedDB) return reject(new Error('IndexedDB is not available in this environment'))
+      const open = indexedDB.open(name, DB_VERSION)
       open.onupgradeneeded = () => {
         const d = open.result
-        // Any older layout is dropped whole: its scans re-index
         for (const store of Array.from(d.objectStoreNames)) d.deleteObjectStore(store)
         d.createObjectStore(CHECKPOINTS, { keyPath: 'ns' }).createIndex('id', 'id')
         d.createObjectStore(ENTRIES, { keyPath: ['ns', 'block', 'logIndex'] })
       }
       open.onsuccess = () => {
         const d = open.result
-        // Let a tab with a newer version of the library upgrade the database; reopen on next use
         const opened = connection
-        // Only this connection's own end clears it, not a later one's
         const forget = () => {
           if (connection === opened) connection = undefined
         }
+        // Lets a newer library version upgrade the database; reopens on next use
         d.onversionchange = () => {
           d.close()
           forget()
@@ -178,24 +126,20 @@ export function indexedDBStorage(
     return connection
   }
 
+  const getCheckpoint = (store: IDBObjectStore, ns: string) =>
+    req(store.get(ns) as IDBRequest<StoredCheckpoint | undefined>)
+  const listCheckpoints = (store: IDBObjectStore, id: string) =>
+    req(store.index('id').getAll(id) as IDBRequest<StoredCheckpoint[]>)
+
   return {
     key: `indexeddb:${name}`,
-    async getCheckpoint(ns) {
-      const tx = (await db()).transaction(CHECKPOINTS, 'readonly')
-      return req(tx.objectStore(CHECKPOINTS).get(ns) as IDBRequest<StoredCheckpoint | undefined>)
-    },
     async listCheckpoints(id) {
-      const tx = (await db()).transaction(CHECKPOINTS, 'readonly')
-      return req(tx.objectStore(CHECKPOINTS).index('id').getAll(id) as IDBRequest<StoredCheckpoint[]>)
-    },
-    async getEntries(ns) {
-      const tx = (await db()).transaction(ENTRIES, 'readonly')
-      return req(tx.objectStore(ENTRIES).getAll(nsRange(ns)) as IDBRequest<StoredEntry[]>)
+      return listCheckpoints((await db()).transaction(CHECKPOINTS).objectStore(CHECKPOINTS), id)
     },
     async getScan(ns) {
-      const tx = (await db()).transaction([CHECKPOINTS, ENTRIES], 'readonly')
+      const tx = (await db()).transaction([CHECKPOINTS, ENTRIES])
       const [checkpoint, entries] = await Promise.all([
-        req(tx.objectStore(CHECKPOINTS).get(ns) as IDBRequest<StoredCheckpoint | undefined>),
+        getCheckpoint(tx.objectStore(CHECKPOINTS), ns),
         req(tx.objectStore(ENTRIES).getAll(nsRange(ns)) as IDBRequest<StoredEntry[]>),
       ])
       return checkpoint ? { checkpoint, entries } : { entries }
@@ -207,28 +151,26 @@ export function indexedDBStorage(
       let refused: string | undefined
       try {
         const [current, sameId] = await Promise.all([
-          req(checkpoints.get(checkpoint.ns) as IDBRequest<StoredCheckpoint | undefined>),
-          req(checkpoints.index('id').getAll(checkpoint.id) as IDBRequest<StoredCheckpoint[]>),
+          getCheckpoint(checkpoints, checkpoint.ns),
+          listCheckpoints(checkpoints, checkpoint.id),
         ])
         refused = conflict(checkpoint, expected, current, sameId)
         if (refused) {
           tx.abort()
         } else {
           const store = tx.objectStore(ENTRIES)
-          // put() throws synchronously for a value that can't be cloned: abort, so nothing lands
           for (const ns of replaces) {
             checkpoints.delete(ns)
             store.delete(nsRange(ns))
           }
+          // put() throws synchronously for a value that can't be cloned
           for (const e of entries) store.put(e)
           checkpoints.put(checkpoint)
         }
       } catch (e) {
         try {
           tx.abort()
-        } catch {
-          // already finished
-        }
+        } catch {}
         await finished.catch(() => {})
         throw e
       }
@@ -249,18 +191,18 @@ export function indexedDBStorage(
   }
 }
 
-// ---------- memory ----------
-
-/** Keeps scans in memory, for tests or as a reference for your own `ScanStorage`. */
 export function memoryStorage(): ScanStorage {
   const checkpoints = new Map<string, StoredCheckpoint>()
   const entries = new Map<string, Map<string, StoredEntry>>()
+  const remove = (namespaces: readonly string[]) => {
+    for (const ns of namespaces) {
+      checkpoints.delete(ns)
+      entries.delete(ns)
+    }
+  }
   return {
     key: `memory:${Math.random().toString(36).slice(2)}`,
-    getCheckpoint: async (ns) => structuredClone(checkpoints.get(ns)),
-    listCheckpoints: async (id) =>
-      structuredClone([...checkpoints.values()].filter((c) => c.id === id)),
-    getEntries: async (ns) => structuredClone([...(entries.get(ns)?.values() ?? [])]),
+    listCheckpoints: async (id) => structuredClone([...checkpoints.values()].filter((c) => c.id === id)),
     async getScan(ns) {
       const checkpoint = structuredClone(checkpoints.get(ns))
       const list = structuredClone([...(entries.get(ns)?.values() ?? [])])
@@ -270,22 +212,13 @@ export function memoryStorage(): ScanStorage {
       const sameId = [...checkpoints.values()].filter((c) => c.id === checkpoint.id)
       const refused = conflict(checkpoint, expected, checkpoints.get(checkpoint.ns), sameId)
       if (refused) throw new ConflictError(refused)
-      // Clone first, so a value that can't be cloned fails before anything is written
       const cloned = structuredClone(list)
       const map = entries.get(checkpoint.ns) ?? new Map<string, StoredEntry>()
       for (const e of cloned) map.set(`${e.block}:${e.logIndex}`, e)
-      for (const ns of replaces) {
-        checkpoints.delete(ns)
-        entries.delete(ns)
-      }
+      remove(replaces)
       entries.set(checkpoint.ns, map)
       checkpoints.set(checkpoint.ns, structuredClone(checkpoint))
     },
-    async deleteNamespaces(namespaces) {
-      for (const ns of namespaces) {
-        checkpoints.delete(ns)
-        entries.delete(ns)
-      }
-    },
+    deleteNamespaces: async (namespaces) => remove(namespaces),
   }
 }

@@ -78,7 +78,8 @@ const result = await indexer.run({
   status: 'idle' | 'saved' | 'scanning' | 'following' | 'done' | 'error' | 'aborted',
   error?: string,               // set exactly when status is 'error', e.g. "Your RPC doesn't serve historical logs: …"
   entries: Entry<T>[],          // newest first, including the unsaved tip window
-  floor?, latestBlock?, finalizedHead?, scannedDownTo?: bigint,
+  floor: bigint,
+  latestBlock?, finalizedHead?, scannedDownTo?: bigint,
   complete: boolean,            // the saved scan reached the floor, or stopWhen matched a saved entry
   progress: number,             // 0–1 of the blocks from the floor to the finalized head
 }
@@ -87,7 +88,7 @@ const result = await indexer.run({
 
 ### Helpers
 
-`findDeploymentBlock(client, address)`, `memoryStorage` (for tests), `classifyLogError`, `errorInfo`, `rangeHint` and `shortMessage` are exported too.
+`findDeploymentBlock(client, address)`, `memoryStorage` (for tests), `classifyLogError`, `errorInfo` and `shortMessage` are exported too.
 
 ## Where to run it
 

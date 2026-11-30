@@ -1,16 +1,12 @@
-// How a failed RPC call is handled. Range errors shrink the chunk, refusals end the scan, and
-// anything else (timeouts, 429s, odd errors) is retried.
-
 export type LogErrorKind = 'range' | 'refused' | 'temporary'
 
 export interface ErrorInfo {
   readonly code?: number | undefined
   readonly status?: number | undefined
-  /** Every message in the error's `cause` chain, joined with " | ". */
   readonly message: string
 }
 
-/** viem nests the transport's error several `cause`s deep: collect codes and messages from all. */
+/** Codes and messages from the whole `cause` chain: viem nests the transport's error. */
 export function errorInfo(e: unknown): ErrorInfo {
   const chain: unknown[] = []
   for (let cur = e, i = 0; cur && i < 10; i++) {
@@ -48,20 +44,7 @@ const num = (digits: string, k: string | undefined) => {
   return k ? n * 1000n : n
 }
 
-/**
- * The largest block range the RPC said it accepts, when its error names one. Messages seen from
- * public RPCs:
- *
- * - "Based on your parameters, this block range should work: [0x1000000, 0x1000009]" (Alchemy, Blast)
- * - "query returned more than 10000 results. Try with this block range [0x…, 0x…]." (Infura)
- * - "range 1000000 exceeds limit of 10000" (MEV Blocker)
- * - "eth_getLogs is limited to 0 - 50 blocks range" (1RPC)
- * - "eth_getLogs is limited to a 10,000 range" (QuickNode)
- * - "'fromBlock'-'toBlock' range too large. Max range: 800" (Cloudflare)
- * - "You can make eth_getLogs requests with up to a 2K block range" (Alchemy)
- * - "ranges over 100 blocks are not supported on free plan" (dRPC)
- * - "block range greater than 2000 max" (Flashbots)
- */
+/** The largest block range the RPC's error says it accepts. Examples in test/errors.test.ts. */
 export function rangeHint(message: string): bigint | undefined {
   const hex = /\[\s*(0x[0-9a-f]+)\s*,\s*(0x[0-9a-f]+)\s*\]/i.exec(message)
   if (hex?.[1] && hex[2]) {
@@ -69,11 +52,8 @@ export function rangeHint(message: string): bigint | undefined {
     return size > 0n ? size : undefined
   }
   const patterns = [
-    // "limit of 10000", "limited to a 10,000", "limited to 0 - 50", "Max range: 800"
     /\b(?:limit(?:ed)?(?: of| to| is)?|max(?:imum)?(?: block)?(?: range)?(?: is| of)?)\s*:?\s*(?:a |an |the )?(?:0\s*-\s*)?(\d[\d,_]*)\s*(k)?\b/i,
-    // "100 blocks", "2K block range"
     /(\d[\d,_]*)\s*(k)?\s*blocks?\b/i,
-    // "2000 max"
     /(\d[\d,_]*)\s*(k)?\s*max\b/i,
   ]
   for (const re of patterns) {
@@ -86,7 +66,7 @@ export function rangeHint(message: string): bigint | undefined {
   return undefined
 }
 
-/** The RPC's own words when it sent any, else viem's summary. One line, at most 300 characters. */
+/** The RPC's own words if any, else viem's summary: one line, at most 300 characters. */
 export function shortMessage(e: unknown): string {
   const x = e as { details?: unknown; shortMessage?: unknown; message?: unknown } | undefined
   const m =
