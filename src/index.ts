@@ -1,0 +1,20 @@
+export {
+  createReverseIndexer,
+  ReverseIndexer,
+  type Entry,
+  type Floor,
+  type IndexedLog,
+  type ReverseIndexerOptions,
+  type RunOptions,
+  type ScanStatus,
+  type Snapshot,
+} from './indexer'
+export { findBlockByTimestamp, findDeploymentBlock } from './blocks'
+export {
+  classifyLogError,
+  errorInfo,
+  rangeHint,
+  shortMessage,
+  type ErrorInfo,
+  type LogErrorKind,
+} from './errors'
