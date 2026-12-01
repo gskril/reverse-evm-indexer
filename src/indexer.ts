@@ -86,7 +86,7 @@ class ScanError extends Error {}
 const rpcMessage = (e: unknown) => {
   const m = shortMessage(e)
   const { status } = errorInfo(e)
-  if (/^\s*"?\s*<(!doctype|html)/i.test(m))
+  if (/^\s*"?\s*<(!doctype|html)/i.test(m) || /unexpected token '?<|<!doctype|<html/i.test(errorInfo(e).message))
     return `HTTP ${status ?? 'error'}: the RPC answered with a web page instead of JSON (wrong URL, or it needs a key)`
   return /failed to fetch|networkerror|load failed/i.test(errorInfo(e).message)
     ? `${m} (the RPC is unreachable, or doesn't allow requests from this site)`
@@ -402,8 +402,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       expected = stamped.updatedAt
     }
 
+    let all: StoredCheckpoint[]
     try {
-      const all = await storage.listCheckpoints(o.id)
+      all = await storage.listCheckpoints(o.id)
       if (all.some((c) => isNewerScan(c, cp)))
         throw new ScanError('A newer version of this scan has replaced this one. Reload the page to use it.')
       const loaded = all.find((c) => c.ns === ns)
@@ -412,9 +413,6 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         cp = loaded.rpcKey === rpcKey ? loaded : { ...loaded, rpcKey, chunkSize: initialChunk.toString() }
         stored = (await storage.getScan(ns)).entries.map((e) => fromStored<T>(e)).sort(byNewest)
       }
-      // The new version replaces the old ones in the same transaction
-      const older = all.filter((c) => c.ns !== ns).map((c) => c.ns)
-      if (older.length) await commit(cp, [], older)
     } catch (e) {
       return fail(e, "Couldn't read the saved scan")
     }
@@ -438,6 +436,25 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       }
     }
 
+    // Before anything is written: an RPC for another chain must not replace or extend a scan
+    try {
+      const chainId = await retry(() => getChainId(client))
+      if (client.chain && client.chain.id !== chainId)
+        throw new ScanError(`Your RPC is for chain ${chainId}, not ${client.chain.name} (${client.chain.id}).`)
+      const other = all.find((c) => c.chainId !== undefined && c.chainId !== chainId)
+      if (other)
+        throw new ScanError(
+          `Your RPC is for chain ${chainId}, but this scan was saved from chain ${other.chainId}. Use an RPC for chain ${other.chainId}, or reset the scan.`,
+        )
+      cp = { ...cp, chainId }
+      // The new version replaces the old ones in the same transaction
+      const older = all.filter((c) => c.ns !== ns).map((c) => c.ns)
+      if (older.length) await commit(cp, [], older)
+    } catch (e) {
+      return fail(e, 'Your RPC failed')
+    }
+
+
     const timestamps = this.timestamps
     if (timestamps.size > 100_000) timestamps.clear()
     const blockKey = (number: bigint, hash: Hex | null | undefined) => hash ?? `#${number}`
@@ -452,6 +469,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
               const b = await retry(() =>
                 getBlock(client, hash ? { blockHash: hash } : { blockNumber: number }),
               )
+              if (b?.timestamp == null) throw new Error('the block has no timestamp')
               timestamps.set(key, b.timestamp)
             } catch (e) {
               if (signal?.aborted) throw e
@@ -576,14 +594,6 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     }
 
     try {
-      const chainId = await retry(() => getChainId(client))
-      if (client.chain && client.chain.id !== chainId)
-        throw new ScanError(`Your RPC is for chain ${chainId}, not ${client.chain.name} (${client.chain.id}).`)
-      if (cp.chainId !== undefined && cp.chainId !== chainId)
-        throw new ScanError(
-          `Your RPC is for chain ${chainId}, but this scan was saved from chain ${cp.chainId}. Use an RPC for chain ${cp.chainId}, or reset the scan.`,
-        )
-      cp = { ...cp, chainId }
       const head = await retry(() => getBlockNumber(client, { cacheTime: 0 }))
       latest = head
       const finalizedBlock = await retry(

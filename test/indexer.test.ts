@@ -142,6 +142,9 @@ describe('RPC failures', () => {
     c.request = async (method, params, signal) =>
       method === 'eth_chainId' ? '0x2105' : chainRequest(method, params, signal)
     expect((await indexer(c, { dbName }).run()).error).toMatch(/saved from chain 1/)
+    // Not even a new version replaces the saved one
+    expect((await indexer(c, { dbName, version: 2 }).run()).error).toMatch(/saved from chain 1/)
+    expect(blocks((await indexer(c, { dbName }).read()).entries)).toEqual(ALL)
     c.request = chainRequest
 
     // A finalized block above the head is capped at the head
@@ -295,6 +298,13 @@ describe('options', () => {
     const failed = await indexer(headers, { dbName, timestamps: true, retries: 2 }).run()
     expect(failed.error).toMatch(/timestamp of block/)
     headers.failures.eth_getBlockByHash = []
+    const plain = headers.request.bind(headers)
+    headers.request = async (method, params, signal) => {
+      const r = await plain(method, params, signal)
+      return method === 'eth_getBlockByHash' ? { ...(r as object), timestamp: undefined } : r
+    }
+    expect((await indexer(headers, { dbName, timestamps: true }).run()).error).toMatch(/timestamp of block/)
+    headers.request = plain
     const fixed = await indexer(headers, { dbName, timestamps: true }).run()
     expect(fixed.entries.map((e) => e.timestamp)).toEqual(ALL.map(timestampOf))
   })
