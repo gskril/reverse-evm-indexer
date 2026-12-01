@@ -34,12 +34,15 @@ export function errorInfo(e: unknown): ErrorInfo {
 
 const RANGE =
   /block range|max(imum)? (block )?range|range (is )?too (large|wide|big)|ranges? (over|greater)|limited to|exceed(s|ed)? .*(range|blocks|results|limit)|exceeds? (the )?limit|too many (results|logs|blocks)|query returned more than|response size|log response|should work: \[/i
+const BEHIND = /beyond (the )?(current )?head|header not found|unknown block/i
 const REFUSED =
   /4444|pruned|history (is )?(not )?available|archive|not supported|method not (found|available)|not allowed|not whitelisted|does not exist|personal token|api key|unauthorized/i
 
 export function classifyLogError(info: ErrorInfo): LogErrorKind {
   // Before the patterns: a timeout's message has the URL, which may say "archive"
   if (info.timeout || info.status === 429 || info.code === 429) return 'temporary'
+  // A node behind the others: "block range extends beyond current head block" isn't a range limit
+  if (BEHIND.test(info.message)) return 'temporary'
   // Before REFUSED: "ranges over 100 blocks are not supported" is a range limit, not a refusal
   if (RANGE.test(info.message)) return 'range'
   if (REFUSED.test(info.message) || info.code === -32601) return 'refused'

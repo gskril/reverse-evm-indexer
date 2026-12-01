@@ -137,12 +137,13 @@ Snapshots are structured-cloneable, so they can be posted straight from the work
 - **The library's storage format changes:** it does the same thing.
 - **The database layout itself changes:** opening the database drops every store and recreates it. Tabs still open on the old layout lose their connection, so they can't write over the new data.
 - `reset()` deletes every version of an id, holding the lock, so it waits for a running scan to finish. `reset({ when })` asks `when` once it holds the lock and keeps everything if it returns false: use it when the reason to delete might go away while waiting (the user turned the feature back on in another tab).
-- The learned chunk size is stored per RPC, keyed by a hash of the URL rather than the URL itself, since URLs often contain API keys.
+- The learned chunk size is stored for the RPC last used, keyed by a hash of the URL rather than the URL itself, since URLs often contain API keys. Switching RPC starts again from the initial size.
+- Each run checks the RPC's chain ID against the client's `chain` (if set) and the chain the scan was saved from, and stops with an error on a mismatch.
 
 ## Example
 
 ```sh
-bun install
+bun install          # Bun 1.4 or later (lockfile format)
 bun run example        # Vite dev server: scan WETH into the Uniswap USDC/WETH pool via MEV Blocker
 ```
 

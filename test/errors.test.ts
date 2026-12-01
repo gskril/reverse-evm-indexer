@@ -46,6 +46,7 @@ describe('classifyLogError', () => {
 
   it('treats 429s and unknown errors as temporary', () => {
     expect(classifyLogError({ message: 'Rate limit exceeded', code: 429 })).toBe('temporary')
+    expect(classifyLogError({ message: 'block range extends beyond current head block' })).toBe('temporary')
     expect(classifyLogError({ message: 'Rate limited', status: 429 })).toBe('temporary')
     expect(classifyLogError({ message: 'upstream timeout' })).toBe('temporary')
     expect(classifyLogError({ message: 'method x not found', code: -32601 })).toBe('refused')

@@ -2,7 +2,7 @@
 // tip window, then backward to the floor. One scan per id at a time (Web Locks); other callers
 // follow it over a BroadcastChannel and run once the lock frees.
 import type { AbiEvent, Address, Client, GetLogsParameters, GetLogsReturnType, Hex } from 'viem'
-import { getBlock, getBlockNumber, getLogs } from 'viem/actions'
+import { getBlock, getBlockNumber, getChainId, getLogs } from 'viem/actions'
 
 import { classifyLogError, errorInfo, isAbort, isTimeout, rangeHint, shortMessage } from './errors'
 import {
@@ -82,6 +82,17 @@ type FollowPhase<T> =
 
 class ScanError extends Error {}
 
+/** Browsers hide why a fetch failed: say what it usually means. */
+const rpcMessage = (e: unknown) => {
+  const m = shortMessage(e)
+  const { status } = errorInfo(e)
+  if (/^\s*"?\s*<(!doctype|html)/i.test(m))
+    return `HTTP ${status ?? 'error'}: the RPC answered with a web page instead of JSON (wrong URL, or it needs a key)`
+  return /failed to fetch|networkerror|load failed/i.test(errorInfo(e).message)
+    ? `${m} (the RPC is unreachable, or doesn't allow requests from this site)`
+    : m
+}
+
 const NO_LOCKS = "This browser doesn't support Web Locks, which reverse-evm-indexer needs."
 const CHANGED = 'This scan was changed or deleted elsewhere (another tab, or a reset), so this run stopped.'
 
@@ -89,6 +100,23 @@ const withStatus = <T>(s: Snapshot<T>, status: Exclude<ScanStatus, 'error'>): Sn
   const { error: _error, status: _status, ...state } = s
   return { ...state, status }
 }
+
+/** Stops waiting for the caller's callback as soon as `signal` aborts, so it can't hold the lock. */
+const abortable = <A>(fn: () => A | Promise<A>, signal?: AbortSignal) =>
+  new Promise<A>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason)
+    const onAbort = () => reject(signal?.reason)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve()
+      .then(fn)
+      .then(resolve, reject)
+      .finally(() => signal?.removeEventListener('abort', onAbort))
+  })
+const askUnlessAborted = (ask: () => boolean | Promise<boolean>, signal?: AbortSignal) =>
+  abortable(ask, signal).catch((e: unknown) => {
+    if (signal?.aborted) return false
+    throw e
+  })
 
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
@@ -174,7 +202,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const floor = BigInt(opts.floor)
     this.floor = floor < 0n ? 0n : floor
     this.storage = opts.storage ?? indexedDBStorage(opts.dbName)
-    this.lockName = `reverse-evm-indexer:${this.storage.key}:${opts.id}`
+    this.lockName = `reverse-evm-indexer:${JSON.stringify([this.storage.key, opts.id])}`
   }
 
   private get locks(): LockManager | undefined {
@@ -197,7 +225,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const post = (snapshot: Snapshot<T>) =>
       channel?.postMessage({ ns: this.ns, snapshot } satisfies Broadcast<T>)
     const lead = async () => {
-      if (shouldRun && !(await shouldRun())) {
+      if (shouldRun && !(await askUnlessAborted(shouldRun, signal))) {
         const saved = await this.read().catch(() => this.snapshot('idle', undefined, []))
         return withStatus(saved, 'aborted')
       }
@@ -222,7 +250,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const locks = this.locks
     if (!locks) throw new Error(NO_LOCKS)
     await locks.request(this.lockName, signal ? { signal } : {}, async () => {
-      if (when && !(await when())) return
+      if (when && !(await askUnlessAborted(when, signal))) return
       const cps = await this.storage.listCheckpoints(this.opts.id)
       signal?.throwIfAborted()
       await this.storage.deleteNamespaces(cps.map((c) => c.ns))
@@ -352,7 +380,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const fail = (e: unknown, prefix: string) => {
       if (signal?.aborted || isAbort(e)) return snap('aborted')
       if (e instanceof ConflictError) return snap('error', CHANGED)
-      return snap('error', e instanceof ScanError ? e.message : `${prefix}: ${shortMessage(e)}`)
+      return snap('error', e instanceof ScanError ? e.message : `${prefix}: ${rpcMessage(e)}`)
     }
 
     const commit = async (next: StoredCheckpoint, entries: readonly Entry<T>[], replaces?: string[]) => {
@@ -437,12 +465,15 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       const seen = new Set<string>()
       for (const log of logs) {
         const l = log as IndexedLog<TEvent> & { blockTimestamp?: bigint | null }
-        if (l.blockNumber == null || l.logIndex == null || !l.transactionHash) continue
+        if (l.blockNumber == null || l.logIndex == null || !l.transactionHash)
+          throw new ScanError(
+            "Your RPC returned a log without its block number, index or transaction hash, so this range wasn't saved.",
+          )
         if (l.blockNumber < fromBlock || l.blockNumber > toBlock) continue
         const key = `${l.blockNumber}:${l.logIndex}`
         if (seen.has(key)) continue
         seen.add(key)
-        const value = o.map ? await o.map(log) : (log as unknown as T)
+        const value = o.map ? await abortable(() => o.map!(log), signal) : (log as unknown as T)
         if (value === undefined) continue
         const timestamp =
           l.blockTimestamp != null
@@ -509,14 +540,14 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           const kind = classifyLogError(errorInfo(e))
           if (kind === 'refused')
             throw new ScanError(`Your RPC doesn't serve historical logs: ${shortMessage(e)}`)
-          if (kind !== 'range') throw new ScanError(`Your RPC kept failing: ${shortMessage(e)}`)
+          if (kind !== 'range') throw new ScanError(`Your RPC kept failing: ${rpcMessage(e)}`)
           cp = { ...cp, chunkSize: shrink(size, end - start + 1n, e).toString() }
           timeouts = 0
           continue
         }
         timeouts = 0
         const found = await toEntries(logs, start, end).catch((e: unknown) => {
-          if (signal?.aborted) throw e
+          if (signal?.aborted || e instanceof ScanError) throw e
           throw new ScanError(`Couldn't read a log with map(): ${shortMessage(e)}`)
         })
         if (await onChunk(start, end, found)) return
@@ -526,6 +557,14 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     }
 
     try {
+      const chainId = await retry(() => getChainId(client))
+      if (client.chain && client.chain.id !== chainId)
+        throw new ScanError(`Your RPC is for chain ${chainId}, not ${client.chain.name} (${client.chain.id}).`)
+      if (cp.chainId !== undefined && cp.chainId !== chainId)
+        throw new ScanError(
+          `Your RPC is for chain ${chainId}, but this scan was saved from chain ${cp.chainId}. Use an RPC for chain ${cp.chainId}, or reset the scan.`,
+        )
+      cp = { ...cp, chainId }
       const head = await retry(() => getBlockNumber(client, { cacheTime: 0 }))
       latest = head
       const finalizedBlock = await retry(
@@ -544,7 +583,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       if (finalizedBlock && finalizedBlock.number == null)
         throw new ScanError("Your RPC's finalized block has no number.")
       const depth = o.fallbackDepth ?? 96n
-      const finalized = finalizedBlock?.number ?? (head > depth ? head - depth : 0n)
+      const reported = finalizedBlock?.number ?? (head > depth ? head - depth : 0n)
+      // Nodes behind a load balancer can disagree: never treat blocks above the head as final
+      const finalized = reported > head ? head : reported
 
       // A range entirely below a raised floor is replaced by an empty one at the floor, so
       // lowering the floor again fetches the gap

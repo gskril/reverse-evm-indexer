@@ -119,6 +119,41 @@ describe('RPC failures', () => {
     expect(lagging.scannedDownTo).toBe(29_991n)
     expect(lagging.latestBlock).toBe(29_990n)
     expect(blocks((await indexer(c, { dbName }).run()).entries)).toEqual(ALL)
+
+    // A log missing its index fails the range rather than saving a gap
+    const broken = chain()
+    const brokenDb = freshDb()
+    const healthy = broken.request.bind(broken)
+    broken.request = async (method, params, signal) => {
+      const r = await healthy(method, params, signal)
+      if (method !== 'eth_getLogs' || !Array.isArray(r) || !r.length) return r
+      return r.map((l, i) => (i === 0 ? { ...l, logIndex: null } : l))
+    }
+    expect((await indexer(broken, { dbName: brokenDb }).run()).error).toMatch(/without its block number/)
+    broken.request = healthy
+    expect(blocks((await indexer(broken, { dbName: brokenDb }).run()).entries)).toEqual(ALL)
+
+    // An RPC for another chain: against the client's chain, and against the saved scan's
+    const base = { id: 8453, name: 'Base' }
+    expect((await indexer(c, { client: Object.assign(c.client(), { chain: base }) }).run()).error).toMatch(
+      /for chain 1, not Base/,
+    )
+    const chainRequest = c.request.bind(c)
+    c.request = async (method, params, signal) =>
+      method === 'eth_chainId' ? '0x2105' : chainRequest(method, params, signal)
+    expect((await indexer(c, { dbName }).run()).error).toMatch(/saved from chain 1/)
+    c.request = chainRequest
+
+    // A finalized block above the head is capped at the head
+    const ahead = chain()
+    const aheadRequest = ahead.request.bind(ahead)
+    ahead.request = async (method, params, signal) => {
+      const r = (await aheadRequest(method, params, signal)) as { number?: string }
+      if (method === 'eth_getBlockByNumber' && (params as unknown[])[0] === 'finalized')
+        return { ...r, number: `0x${(30_008).toString(16)}` }
+      return r
+    }
+    expect((await indexer(ahead).run()).finalizedHead).toBe(30_000n)
   })
 
   it('shrinks a range that times out, and reports a timeout elsewhere as an error', async () => {
@@ -202,6 +237,12 @@ describe('RPC failures', () => {
     setTimeout(() => ctrl.abort(), 50)
     expect((await run).status).toBe('aborted')
     expect(Date.now() - t0).toBeLessThan(1_000)
+
+    // Nor does a map() that never settles hold the run
+    const stuck = new AbortController()
+    const mapping = indexer(chain(), { map: () => new Promise(() => {}) }).run({ signal: stuck.signal })
+    setTimeout(() => stuck.abort(), 50)
+    expect((await mapping).status).toBe('aborted')
   })
 
   it('counts a log the RPC returns twice once', async () => {
@@ -317,7 +358,7 @@ describe('versions and reset', () => {
 })
 
 describe('tabs', () => {
-  const lockOf = (key: string) => `reverse-evm-indexer:${key}:test:transfers`
+  const lockOf = (key: string) => `reverse-evm-indexer:${JSON.stringify([key, 'test:transfers'])}`
   function holdLock(name: string) {
     let release!: () => void
     const held = new Promise<void>((r) => (release = r))
@@ -336,6 +377,19 @@ describe('tabs', () => {
     const dbName = freshDb()
     expect((await indexer(c).run({ shouldRun: () => false })).status).toBe('aborted')
     expect(c.calls.eth_getLogs ?? 0).toBe(0)
+    // Aborting while a slow shouldRun or when is pending frees the lock
+    const never = () => new Promise<boolean>(() => {})
+    const stuck = new AbortController()
+    const slowRun = indexer(c).run({ shouldRun: never, signal: stuck.signal })
+    const slowReset = new AbortController()
+    await wait(5)
+    stuck.abort()
+    expect((await slowRun).status).toBe('aborted')
+    const resetting = indexer(c).reset({ when: never, signal: slowReset.signal })
+    await wait(5)
+    slowReset.abort()
+    await resetting
+    expect((await indexer(c).run()).status).toBe('done')
 
     const ctrl = new AbortController()
     const leader = indexer(c, { dbName }).run({ signal: ctrl.signal })

@@ -19,6 +19,7 @@ export interface StoredCheckpoint {
   readonly format: number
   readonly version: number
   readonly rpcKey: string
+  readonly chainId?: number
   readonly chunkSize: string
   readonly range?: StoredRange
   readonly updatedAt: number
