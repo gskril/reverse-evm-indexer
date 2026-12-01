@@ -19,7 +19,7 @@ Its only dependency is `viem` 2.57.9 or later (a peer dependency).
 npm install reverse-evm-indexer viem
 ```
 
-Every push to `main` and every PR also publishes a preview build through [pkg.pr.new](https://pkg.pr.new): `npm install https://pkg.pr.new/gskril/reverse-evm-indexer/reverse-evm-indexer@<commit>` (or `@main`, or `@<PR number>`).
+Every push to `main` and every PR also publishes a preview build through [pkg.pr.new](https://pkg.pr.new): `npm install https://pkg.pr.new/gskril/reverse-evm-indexer@<commit>` (or `@main`, or `@<PR number>`).
 
 ## Usage
 
