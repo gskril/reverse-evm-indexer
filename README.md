@@ -16,10 +16,10 @@ Its only dependency is `viem` 2.57.9 or later (a peer dependency).
 ## Install
 
 ```sh
-bun add github:gskril/reverse-evm-indexer#<commit-or-tag>
+npm install reverse-evm-indexer viem
 ```
 
-The package ships TypeScript source (`src/index.ts`) with no build step. Bundlers like Vite and esbuild compile it directly, and `tsc` with `"moduleResolution": "bundler"` type-checks it. Pin a commit or tag.
+Every push to `main` and every PR also publishes a preview build through [pkg.pr.new](https://pkg.pr.new): `npm install https://pkg.pr.new/gskril/reverse-evm-indexer@<commit>` (or `@main`, or `@<PR number>`).
 
 ## Usage
 
@@ -154,6 +154,7 @@ Open two tabs to see one follow the other. Reload mid-scan to see it resume.
 bun run test           # unit tests: mock chain + fake-indexeddb
 bun run e2e            # the example in headless Chromium against a mock RPC
 bun run e2e -- --real  # …plus a real Mainnet scan through MEV Blocker
+bun run build          # bundle to dist/ (runs on publish)
 ```
 
 The e2e test needs Chromium. It uses Playwright's cached browser (`~/.cache/ms-playwright`), or `CHROMIUM_PATH` if set.

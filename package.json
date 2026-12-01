@@ -3,14 +3,27 @@
   "version": "0.1.0",
   "description": "Index EVM logs in the browser from the chain tip backwards, against an RPC the user provides. Stored in IndexedDB, resumable, one scan per origin.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gskril/reverse-evm-indexer.git"
+  },
+  "homepage": "https://github.com/gskril/reverse-evm-indexer#readme",
+  "bugs": "https://github.com/gskril/reverse-evm-indexer/issues",
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.mts",
+      "import": "./dist/index.mjs"
+    }
   },
-  "types": "./src/index.ts",
-  "files": ["src", "!src/**/*.test.ts"],
+  "types": "./dist/index.d.mts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
+    "build": "tsdown",
+    "prepublishOnly": "bun run typecheck && bun run test && bun run build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "example": "vite examples/browser",
@@ -22,7 +35,9 @@
   "devDependencies": {
     "@types/node": "^26.6.11",
     "fake-indexeddb": "^6.2.8",
+    "pkg-pr-new": "^0.0.95",
     "playwright-core": "^1.65.1",
+    "tsdown": "^0.23.7",
     "typescript": "^7.0.2",
     "viem": "^2.58.8",
     "vite": "^8.4.0",
