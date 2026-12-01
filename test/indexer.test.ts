@@ -135,9 +135,15 @@ describe('RPC failures', () => {
     expect(c.calls.eth_getLogs).toBeLessThan(40)
 
     const down = chain()
-    down.request = async () => {
-      throw new TimeoutError({ body: {}, url: 'mock://rpc/1000blocks' })
+    let hangs = 1
+    const downRequest = down.request.bind(down)
+    down.request = async (method, params, signal) => {
+      // The URL says "archive": still a timeout, retried rather than refused
+      if (hangs-- > 0) throw new TimeoutError({ body: {}, url: 'https://archive.example' })
+      return downRequest(method, params, signal)
     }
+    expect((await indexer(down, { retries: 2 }).run()).status).toBe('done')
+    hangs = Number.POSITIVE_INFINITY
     expect((await indexer(down, { retries: 1 }).run()).status).toBe('error')
   })
 
@@ -151,12 +157,23 @@ describe('RPC failures', () => {
         throw new TimeoutError({ body: {}, url: 'mock://rpc/1000blocks' })
       return request(method, params, signal)
     }
-    expect((await indexer(c, { dbName }).run()).error).toMatch(/timed out even for one block/)
-    timeouts = 1
-    // The tip times out once: the backward pass still uses the full size
+    expect((await indexer(c, { dbName, retries: 2 }).run()).error).toMatch(/timed out even for one block/)
+    // Every request hangs once: each retry at the same size succeeds, so nothing shrinks
+    let blips = 0
+    c.request = async (method, params, signal) => {
+      if (method === 'eth_getLogs' && blips++ % 2 === 0)
+        throw new TimeoutError({ body: {}, url: 'mock://rpc' })
+      return request(method, params, signal)
+    }
     c.ranges = []
     expect((await indexer(c, { dbName }).run()).status).toBe('done')
-    expect(c.ranges.some(([from, to]) => to - from + 1n === 10_000n)).toBe(true)
+    expect(c.ranges.filter(([from, to]) => to - from + 1n === 10_000n).length).toBeGreaterThan(1)
+    timeouts = 0
+    c.request = async (method, params, signal) => {
+      if (method === 'eth_getLogs' && timeouts-- > 0)
+        throw new TimeoutError({ body: {}, url: 'mock://rpc/1000blocks' })
+      return request(method, params, signal)
+    }
     const firstSize = async (o: Record<string, unknown> = {}) => {
       c.ranges = []
       c.head += 20_000n

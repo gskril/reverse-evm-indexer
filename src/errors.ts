@@ -4,6 +4,7 @@ export interface ErrorInfo {
   readonly code?: number | undefined
   readonly status?: number | undefined
   readonly message: string
+  readonly timeout?: boolean
 }
 
 /** Codes and messages from the whole `cause` chain: viem nests the transport's error. */
@@ -23,7 +24,12 @@ export function errorInfo(e: unknown): ErrorInfo {
       (m): m is string => typeof m === 'string' && m.length > 0,
     )
   })
-  return { code: find('code'), status: find('status'), message: messages.join(' | ') || String(e) }
+  return {
+    code: find('code'),
+    status: find('status'),
+    message: messages.join(' | ') || String(e),
+    ...(isTimeout(e) ? { timeout: true } : {}),
+  }
 }
 
 const RANGE =
@@ -32,7 +38,8 @@ const REFUSED =
   /4444|pruned|history (is )?(not )?available|archive|not supported|method not (found|available)|not allowed|not whitelisted|does not exist|personal token|api key|unauthorized/i
 
 export function classifyLogError(info: ErrorInfo): LogErrorKind {
-  if (info.status === 429 || info.code === 429) return 'temporary'
+  // Before the patterns: a timeout's message has the URL, which may say "archive"
+  if (info.timeout || info.status === 429 || info.code === 429) return 'temporary'
   // Before REFUSED: "ranges over 100 blocks are not supported" is a range limit, not a refusal
   if (RANGE.test(info.message)) return 'range'
   if (REFUSED.test(info.message) || info.code === -32601) return 'refused'

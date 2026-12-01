@@ -466,11 +466,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
 
     const shrink = (size: bigint, span: bigint, e: unknown) => {
       if (span <= 1n)
-        throw new ScanError(
-          isTimeout(e)
-            ? `Your RPC timed out even for one block: ${shortMessage(e)}`
-            : `Your RPC won't serve logs even one block at a time: ${shortMessage(e)}`,
-        )
+        throw new ScanError(`Your RPC won't serve logs even one block at a time: ${shortMessage(e)}`)
       const hint = isTimeout(e) ? undefined : rangeHint(errorInfo(e).message)
       if (hint !== undefined && hint < span) return hint
       let next = size
@@ -484,9 +480,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       hi: bigint,
       onChunk: (start: bigint, end: bigint, found: Entry<T>[]) => Promise<boolean | void>,
     ) => {
-      // A timeout may be an outage rather than a large range: its smaller size is never saved,
-      // and holds only for this pass
+      // A timeout may be a blip or an outage rather than a large range: it's retried once before
+      // shrinking, and its smaller size is never saved and holds only for this pass
       let timeoutCap: bigint | undefined
+      let timeouts = 0
       while (lo <= hi) {
         const saved = BigInt(cp.chunkSize)
         const size = timeoutCap !== undefined && timeoutCap < saved ? timeoutCap : saved
@@ -498,7 +495,15 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         } catch (e) {
           if (signal?.aborted) throw e
           if (isTimeout(e)) {
-            timeoutCap = shrink(size, end - start + 1n, e)
+            const span = end - start + 1n
+            if (++timeouts >= 2 && span > 1n) {
+              timeoutCap = shrink(size, span, e)
+              timeouts = 0
+            } else if (span <= 1n) {
+              if (timeouts >= (o.retries ?? 8))
+                throw new ScanError(`Your RPC timed out even for one block: ${shortMessage(e)}`)
+              await sleep(Math.min(1000 * 2 ** (timeouts - 1), 8000), signal)
+            }
             continue
           }
           const kind = classifyLogError(errorInfo(e))
@@ -506,8 +511,10 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
             throw new ScanError(`Your RPC doesn't serve historical logs: ${shortMessage(e)}`)
           if (kind !== 'range') throw new ScanError(`Your RPC kept failing: ${shortMessage(e)}`)
           cp = { ...cp, chunkSize: shrink(size, end - start + 1n, e).toString() }
+          timeouts = 0
           continue
         }
+        timeouts = 0
         const found = await toEntries(logs, start, end).catch((e: unknown) => {
           if (signal?.aborted) throw e
           throw new ScanError(`Couldn't read a log with map(): ${shortMessage(e)}`)
