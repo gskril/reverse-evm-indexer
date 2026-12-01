@@ -9,15 +9,6 @@
   },
   "homepage": "https://github.com/gskril/reverse-evm-indexer#readme",
   "bugs": "https://github.com/gskril/reverse-evm-indexer/issues",
-  "keywords": [
-    "ethereum",
-    "evm",
-    "indexer",
-    "viem",
-    "indexeddb",
-    "logs",
-    "browser"
-  ],
   "type": "module",
   "sideEffects": false,
   "exports": {
