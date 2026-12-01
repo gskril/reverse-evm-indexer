@@ -462,8 +462,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     // entries without a timestamp
     const readTimestamps = async (blocks: Map<string, { number: bigint; hash?: Hex | undefined }>) => {
       const missing = [...blocks].filter(([key]) => !timestamps.has(key))
-      for (let i = 0; i < missing.length; i += 8)
-        await Promise.all(
+      for (let i = 0; i < missing.length; i += 8) {
+        // Settled together, so a quick retry never has more than 8 in flight
+        const batch = await Promise.allSettled(
           missing.slice(i, i + 8).map(async ([key, { number, hash }]) => {
             try {
               const b = await retry(() =>
@@ -477,6 +478,9 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
             }
           }),
         )
+        const failed = batch.find((r) => r.status === 'rejected')
+        if (failed) throw failed.reason
+      }
     }
 
     const fetchLogs = (fromBlock: bigint, toBlock: bigint) =>

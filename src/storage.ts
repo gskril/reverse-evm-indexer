@@ -4,7 +4,7 @@ import type { Hex } from 'viem'
 
 /** Opening an older database drops every store: all scans re-index. */
 export const DB_VERSION = 2
-export const FORMAT = 3
+export const FORMAT = 4
 
 export interface StoredRange {
   readonly head: string
