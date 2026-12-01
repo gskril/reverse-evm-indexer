@@ -6,7 +6,7 @@ Index EVM logs in the browser, newest first, using only an RPC URL the user prov
 
 - **Newest first.** Scans back from the chain tip, so recent activity shows up in the first few requests.
 - **Resumable.** Every chunk is saved to IndexedDB along with its checkpoint in one transaction. A scan can stop anywhere (closed tab, refused RPC), and the next run fetches only new blocks before carrying on down.
-- **Reorg-free.** Only finalized blocks are saved. The blocks above the finalized block (the tip window) are fetched fresh on every run and never stored.
+- **Reorg-free.** Only finalized blocks are saved. The blocks above the finalized block (the tip window) are fetched fresh on every run and never stored. A reorg during a run can briefly show an orphaned tip entry; the next run replaces it.
 - **Works with any RPC.** Range errors and `eth_getLogs` timeouts shrink the chunk tenfold (1M, 100k, 10k…), or straight to the limit the RPC names in its error message. Temporary errors are retried for about a minute. Refusals (pruned node, no archive access) end the run with a readable message.
 - **One scan per origin.** A Web Lock lets one tab or worker scan an id. Others follow its progress over a BroadcastChannel and take over if it stops.
 - **Versioned.** If you bump `version`, the old version's data is deleted and the scan re-indexes from scratch.
@@ -62,7 +62,7 @@ const result = await indexer.run({
 | `floor` | The lowest block scanned, a number. For a contract's deployment block, call `findDeploymentBlock(client, address)` once and keep the result (it needs an archive RPC). The floor also limits forward scans and the tip window. Lowering it later continues the scan down to the new floor. Raising it hides stored entries below it. If it's raised past everything stored, a new range starts at the floor, and lowering it again re-fetches the blocks in between. |
 | `map` | Turns a log into the stored value; return `undefined` to skip the log. The value must survive `structuredClone` (bigints are fine). Defaults to the log itself. |
 | `stopWhen` | `(entry) => boolean`. Means nothing older than the matching entry is needed, e.g. the event that created the contract you're watching. A match in a saved range ends the scan for good (`complete: true`). A match in the unsaved tip window only skips this run's backward scan. |
-| `timestamps` | Read block timestamps for logs that don't include them (one header request per block). |
+| `timestamps` | Read block timestamps for logs that don't include them: one header request per block, 8 at a time, remembered by block hash. If a header can't be read, that range fails and the next run tries again, so saved entries always have their timestamp. |
 | `initialChunkSize` | Default `1_000_000n`. |
 | `fallbackDepth` | Default `96n`. How far behind the tip to treat as final, used only when the RPC's error explicitly says it doesn't know the `finalized` tag (any other failure is retried, then ends the run). This is an assumption, not a guarantee: on chains without real finality, pick a depth you trust. |
 | `retries` | Default `8` attempts for temporary errors (1 s, 2 s, 4 s, then 8 s apart). |

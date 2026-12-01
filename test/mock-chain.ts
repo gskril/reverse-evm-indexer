@@ -127,6 +127,8 @@ export class MockChain {
         if (n > this.head) return null
         return this.block(n)
       }
+      case 'eth_getBlockByHash':
+        return this.block(BigInt(params[0] as string))
       case 'eth_getCode': {
         const [address, tag] = params as [Address, string]
         const n = this.resolveTag(tag) ?? this.head

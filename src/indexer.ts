@@ -193,6 +193,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
   private readonly floor: bigint
   private readonly storage: ScanStorage
   private readonly lockName: string
+  /** Block timestamps by block hash (by number when the RPC gives no hash), across runs. */
+  private readonly timestamps = new Map<string, bigint>()
 
   constructor(private readonly opts: ReverseIndexerOptions<TEvent, T>) {
     this.version = opts.version ?? 1
@@ -229,8 +231,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         const saved = await this.read().catch(() => this.snapshot('idle', undefined, []))
         return withStatus(saved, 'aborted')
       }
+      // Followers need progress, not every snapshot: each post copies every entry
+      let posted = 0
       const result = await this.scan(rpc, signal, (s) => {
         onProgress?.(s)
+        if (Date.now() - posted < 500) return
+        posted = Date.now()
         post(s)
       })
       post(result)
@@ -432,17 +438,27 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       }
     }
 
-    const timestamps = new Map<bigint, bigint>()
-    const timestampOf = async (block: bigint) => {
-      if (!timestamps.has(block)) {
-        try {
-          const b = await retry(() => getBlock(client, { blockNumber: block }), { times: 3 })
-          timestamps.set(block, b.timestamp)
-        } catch (e) {
-          if (signal?.aborted) throw e
-        }
-      }
-      return timestamps.get(block)
+    const timestamps = this.timestamps
+    if (timestamps.size > 100_000) timestamps.clear()
+    const blockKey = (number: bigint, hash: Hex | null | undefined) => hash ?? `#${number}`
+    // A few at a time; a block whose header can't be read fails its range rather than saving
+    // entries without a timestamp
+    const readTimestamps = async (blocks: Map<string, { number: bigint; hash?: Hex | undefined }>) => {
+      const missing = [...blocks].filter(([key]) => !timestamps.has(key))
+      for (let i = 0; i < missing.length; i += 8)
+        await Promise.all(
+          missing.slice(i, i + 8).map(async ([key, { number, hash }]) => {
+            try {
+              const b = await retry(() =>
+                getBlock(client, hash ? { blockHash: hash } : { blockNumber: number }),
+              )
+              timestamps.set(key, b.timestamp)
+            } catch (e) {
+              if (signal?.aborted) throw e
+              throw new ScanError(`Couldn't read the timestamp of block ${number}: ${rpcMessage(e)}`)
+            }
+          }),
+        )
     }
 
     const fetchLogs = (fromBlock: bigint, toBlock: bigint) =>
@@ -463,6 +479,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
     const toEntries = async (logs: IndexedLog<TEvent>[], fromBlock: bigint, toBlock: bigint) => {
       const out: Entry<T>[] = []
       const seen = new Set<string>()
+      const needed = new Map<string, { number: bigint; hash?: Hex | undefined }>()
       for (const log of logs) {
         const l = log as IndexedLog<TEvent> & { blockTimestamp?: bigint | null }
         if (l.blockNumber == null || l.logIndex == null || !l.transactionHash)
@@ -475,22 +492,24 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         seen.add(key)
         const value = o.map ? await abortable(() => o.map!(log), signal) : (log as unknown as T)
         if (value === undefined) continue
-        const timestamp =
-          l.blockTimestamp != null
-            ? BigInt(l.blockTimestamp)
-            : o.timestamps
-              ? await timestampOf(l.blockNumber)
-              : undefined
+        if (l.blockTimestamp == null && o.timestamps)
+          needed.set(blockKey(l.blockNumber, l.blockHash), { number: l.blockNumber, hash: l.blockHash ?? undefined })
         out.push({
           blockNumber: l.blockNumber,
           logIndex: l.logIndex,
           transactionHash: l.transactionHash,
           ...(l.blockHash ? { blockHash: l.blockHash } : {}),
-          ...(timestamp !== undefined ? { timestamp } : {}),
+          ...(l.blockTimestamp != null ? { timestamp: BigInt(l.blockTimestamp) } : {}),
           value,
         })
       }
-      return out.sort(byNewest)
+      await readTimestamps(needed)
+      return out
+        .map((e) => {
+          const timestamp = e.timestamp ?? timestamps.get(blockKey(e.blockNumber, e.blockHash))
+          return timestamp !== undefined ? { ...e, timestamp } : e
+        })
+        .sort(byNewest)
     }
 
     const matches = (entries: readonly Entry<T>[]) => !!o.stopWhen && entries.some((e) => o.stopWhen!(e))

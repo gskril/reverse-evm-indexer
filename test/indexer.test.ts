@@ -285,8 +285,18 @@ describe('options', () => {
     const withLogTs = chain(30_000n, { logTimestamps: true })
     expect((await indexer(withLogTs).run()).entries[0]!.timestamp).toBe(timestampOf(25_000n))
     expect(withLogTs.calls.eth_getBlockByNumber).toBe(1)
-    const b = await indexer(chain(), { timestamps: true }).run()
+    const headers = chain()
+    const b = await indexer(headers, { timestamps: true }).run()
     expect(b.entries.map((e) => e.timestamp)).toEqual(ALL.map(timestampOf))
+
+    // A header that can't be read fails its range, and the next run fills it in
+    const dbName = freshDb()
+    headers.fail('eth_getBlockByHash', ...Array(20).fill({ code: -32000, message: 'server overloaded' }))
+    const failed = await indexer(headers, { dbName, timestamps: true, retries: 2 }).run()
+    expect(failed.error).toMatch(/timestamp of block/)
+    headers.failures.eth_getBlockByHash = []
+    const fixed = await indexer(headers, { dbName, timestamps: true }).run()
+    expect(fixed.entries.map((e) => e.timestamp)).toEqual(ALL.map(timestampOf))
   })
 })
 
