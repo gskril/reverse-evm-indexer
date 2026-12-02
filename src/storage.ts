@@ -21,6 +21,8 @@ export interface StoredCheckpoint {
   readonly rpcKey: string
   readonly chainId?: number
   readonly chunkSize: string
+  /** How many `eth_getLogs` requests the RPC took at once, last time. */
+  readonly concurrency?: number
   readonly range?: StoredRange
   readonly updatedAt: number
 }

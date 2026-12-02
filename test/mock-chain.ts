@@ -52,6 +52,10 @@ export class MockChain {
   ranges: [bigint, bigint][] = []
   failures: Record<string, RpcFailure[]> = {}
   delayMs = 0
+  /** eth_getLogs requests in flight now, the most at once, and how many were aborted. */
+  inFlight = 0
+  maxInFlight = 0
+  aborted = 0
 
   constructor(o: MockChainOptions) {
     this.head = o.head
@@ -142,14 +146,20 @@ export class MockChain {
         const from = BigInt(f.fromBlock)
         const to = BigInt(f.toBlock)
         this.ranges.push([from, to])
-        if (this.delayMs)
-          await new Promise((resolve, reject) => {
-            const timer = setTimeout(resolve, this.delayMs)
-            signal?.addEventListener('abort', () => {
-              clearTimeout(timer)
-              reject(signal.reason)
+        this.maxInFlight = Math.max(this.maxInFlight, ++this.inFlight)
+        try {
+          if (this.delayMs)
+            await new Promise((resolve, reject) => {
+              const timer = setTimeout(resolve, this.delayMs)
+              signal?.addEventListener('abort', () => {
+                clearTimeout(timer)
+                this.aborted++
+                reject(signal.reason)
+              })
             })
-          })
+        } finally {
+          this.inFlight--
+        }
         if (to - from + 1n > this.maxRange)
           throw { code: -32602, message: this.rangeMessage.replace('{n}', String(this.maxRange)) }
         const addresses = f.address

@@ -41,14 +41,20 @@ function indexer(c: MockChain, o: Record<string, unknown> = {}) {
 }
 
 const blocks = (entries: readonly Entry<unknown>[]) => entries.map((e) => e.blockNumber)
+/** Each range's size, with repeats in a row (ranges sent at once) counted once. */
+const sizes = (ranges: readonly [bigint, bigint][]) =>
+  ranges.map(([a, b]) => b - a + 1n).filter((n, i, all) => i === 0 || all[i - 1] !== n)
 
 describe('RPC failures', () => {
   it('shrinks the chunk tenfold, or to the hint, and remembers it per RPC', async () => {
     const c = chain(30_000n, { maxRange: 1_000n })
     const opts = { initialChunkSize: 1_000_000n, dbName: freshDb() }
     expect(blocks((await indexer(c, opts).run()).entries)).toEqual(ALL)
-    // The tip (10 blocks), then 29,891 down to the floor, then 10k, then 1k
-    expect(c.ranges.slice(0, 4).map(([a, b]) => b - a + 1n)).toEqual([10n, 29_891n, 10_000n, 1_000n])
+    // The tip (10 blocks), then 29,891 down to the floor, then 10k (several at once), then 1k
+    const tried = c.ranges.map(([a, b]) => b - a + 1n)
+    expect(sizes(c.ranges).slice(0, 3)).toEqual([10n, 29_891n, 10_000n])
+    expect(tried.lastIndexOf(10_000n)).toBeLessThan(tried.indexOf(1_000n))
+    expect(tried.slice(tried.indexOf(1_000n)).every((n) => n <= 1_000n)).toBe(true)
 
     c.head = 35_000n
     c.ranges = []
@@ -62,7 +68,7 @@ describe('RPC failures', () => {
 
     const hinted = chain(30_000n, { maxRange: 2_000n, rangeMessage: 'block range greater than {n} max' })
     await indexer(hinted, { initialChunkSize: 1_000_000n }).run()
-    expect(hinted.ranges.slice(0, 3).map(([a, b]) => b - a + 1n)).toEqual([10n, 29_891n, 2_000n])
+    expect(sizes(hinted.ranges).slice(0, 3)).toEqual([10n, 29_891n, 2_000n])
   })
 
   it('reports a refusal, keeps what was saved, and resumes', async () => {
@@ -196,11 +202,14 @@ describe('RPC failures', () => {
       return request(method, params, signal)
     }
     expect((await indexer(c, { dbName, retries: 2 }).run()).error).toMatch(/timed out even for one block/)
-    // Every request hangs once: each retry at the same size succeeds, so nothing shrinks
-    let blips = 0
+    // Every range hangs once: each retry at the same size succeeds, so nothing shrinks
+    const hung = new Set<string>()
     c.request = async (method, params, signal) => {
-      if (method === 'eth_getLogs' && blips++ % 2 === 0)
+      const [f] = (params ?? []) as [{ fromBlock: string; toBlock: string }]
+      if (method === 'eth_getLogs' && !hung.has(`${f.fromBlock}-${f.toBlock}`)) {
+        hung.add(`${f.fromBlock}-${f.toBlock}`)
         throw new TimeoutError({ body: {}, url: 'mock://rpc' })
+      }
       return request(method, params, signal)
     }
     c.ranges = []
@@ -264,6 +273,87 @@ describe('RPC failures', () => {
     const saved = await ix.read()
     expect(saved.entries).toEqual([])
     expect(saved.scannedDownTo).toBe(29_991n)
+  })
+})
+
+describe('requests in flight', () => {
+  it('sends several ranges at once, and saves them in order', async () => {
+    const c = chain(100_000n)
+    c.delayMs = 20
+    c.addTransfer(60_000n, TOKEN, BOB, ALICE, 6n)
+    const downs: bigint[] = []
+    const r = await indexer(c, { initialChunkSize: 1_000n }).run({
+      onProgress: (s) => s.scannedDownTo !== undefined && downs.push(s.scannedDownTo),
+    })
+    expect(blocks(r.entries)).toEqual([60_000n, ...ALL])
+    expect(c.maxInFlight).toBe(8)
+    // Each save moves the checkpoint down by one whole range: none is skipped
+    for (let i = 1; i < downs.length; i++) expect(downs[i - 1]! - downs[i]!).toBeOneOf([0n, 1_000n, 891n])
+
+    const one = chain(100_000n)
+    one.delayMs = 5
+    expect((await indexer(one, { initialChunkSize: 10_000n, maxConcurrency: 1 }).run()).status).toBe('done')
+    expect(one.maxInFlight).toBe(1)
+  })
+
+  it('halves on rate limits, once per burst, and remembers it per RPC', async () => {
+    const c = chain(100_000n)
+    const storage = memoryStorage()
+    const learned = async () => (await storage.listCheckpoints('test:transfers'))[0]?.concurrency
+    const request = c.request.bind(c)
+    // Refuses the first `n` ranges below the tip window (the first ones sent together)
+    const burst = (n: number) => {
+      let calls = 0
+      c.request = async (method, params, signal) => {
+        if (method === 'eth_getLogs' && ++calls > 1 && calls <= n + 1)
+          throw { code: 429, message: 'Too many requests' }
+        return request(method, params, signal)
+      }
+    }
+    c.delayMs = 5
+    const opts = { storage, initialChunkSize: 1_000n, maxConcurrency: 4, retries: 3 }
+
+    // Four refused at once: one cut, from 4 to 2, then back up one at a time
+    burst(4)
+    const progress: number[] = []
+    const r = await indexer(c, opts).run({ onProgress: () => progress.push(c.inFlight) })
+    expect(r.status).toBe('done')
+    expect(Math.min(...progress.slice(2, 6))).toBeLessThanOrEqual(2)
+    expect(await learned()).toBe(4)
+
+    // A run too short to grow back saves where it got to: 2 after the cut, then 3
+    const short = chain(3_000n)
+    const shortStorage = memoryStorage()
+    const shortRequest = short.request.bind(short)
+    let calls = 0
+    short.request = async (method, params, signal) => {
+      if (method === 'eth_getLogs' && ++calls > 1 && calls <= 4) throw { code: 429, message: 'Too many requests' }
+      return shortRequest(method, params, signal)
+    }
+    short.delayMs = 5
+    await indexer(short, { ...opts, storage: shortStorage }).run()
+    expect((await shortStorage.listCheckpoints('test:transfers'))[0]?.concurrency).toBe(3)
+
+    // Another RPC starts again from the default, 4: the next 4,000 blocks are 4 ranges at once
+    short.request = shortRequest
+    short.head = 7_000n
+    short.maxInFlight = 0
+    await indexer(short, { ...opts, storage: shortStorage, maxConcurrency: 8, client: short.client('mock://other') }).run()
+    expect(short.maxInFlight).toBe(4)
+  })
+
+  it('cancels the ranges in flight when stopWhen matches', async () => {
+    const c = chain(100_000n)
+    c.delayMs = 20
+    c.addTransfer(95_000n, TOKEN, BOB, ALICE, 1n)
+    const r = await indexer(c, {
+      initialChunkSize: 1_000n,
+      stopWhen: (e: Entry<unknown>) => e.blockNumber === 95_000n,
+    }).run()
+    expect(blocks(r.entries)).toEqual([95_000n])
+    expect(r.complete).toBe(true)
+    expect(c.aborted).toBeGreaterThan(0)
+    expect(c.inFlight).toBe(0)
   })
 })
 
@@ -411,6 +501,8 @@ describe('tabs', () => {
     await resetting
     expect((await indexer(c).run()).status).toBe('done')
 
+    // Slow enough that the leader is still scanning when it's aborted
+    c.delayMs = 50
     const ctrl = new AbortController()
     const leader = indexer(c, { dbName }).run({ signal: ctrl.signal })
     await wait(10)

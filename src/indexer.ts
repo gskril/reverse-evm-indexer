@@ -60,6 +60,10 @@ export interface ReverseIndexerOptions<TEvent extends AbiEvent | undefined, T> {
   readonly timestamps?: boolean
   readonly fallbackDepth?: bigint
   readonly initialChunkSize?: bigint
+  /** `eth_getLogs` requests in flight when an RPC is first used. Default 4. */
+  readonly concurrency?: number
+  /** The most requests in flight. Default 8; 1 scans one chunk at a time. */
+  readonly maxConcurrency?: number
   readonly retries?: number
   readonly storage?: ScanStorage
   readonly dbName?: string
@@ -410,7 +414,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       const loaded = all.find((c) => c.ns === ns)
       if (loaded) {
         expected = loaded.updatedAt
-        cp = loaded.rpcKey === rpcKey ? loaded : { ...loaded, rpcKey, chunkSize: initialChunk.toString() }
+        const { concurrency: _learned, ...forOtherRpc } = loaded
+        cp = loaded.rpcKey === rpcKey ? loaded : { ...forOtherRpc, rpcKey, chunkSize: initialChunk.toString() }
         stored = (await storage.getScan(ns)).entries.map((e) => fromStored<T>(e)).sort(byNewest)
       }
     } catch (e) {
@@ -422,16 +427,17 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       {
         times = o.retries ?? 8,
         retryable = (e: unknown) => classifyLogError(errorInfo(e)) === 'temporary',
-      }: { times?: number; retryable?: (e: unknown) => boolean } = {},
+        signal: stop = signal,
+      }: { times?: number; retryable?: (e: unknown) => boolean; signal?: AbortSignal | undefined } = {},
     ): Promise<A> => {
       for (let attempt = 1; ; attempt++) {
-        signal?.throwIfAborted()
+        stop?.throwIfAborted()
         try {
           return await fn()
         } catch (e) {
-          if (signal?.aborted) throw signal.reason
+          if (stop?.aborted) throw stop.reason
           if (attempt >= times || !retryable(e)) throw e
-          await sleep(Math.min(1000 * 2 ** (attempt - 1), 8000), signal)
+          await sleep(Math.min(1000 * 2 ** (attempt - 1), 8000), stop)
         }
       }
     }
@@ -483,20 +489,55 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       }
     }
 
-    const fetchLogs = (fromBlock: bigint, toBlock: bigint) =>
-      retry(
-        () =>
-          getLogs(client, {
+    // Requests in flight: halved when the RPC pushes back (429s and other temporary errors), one
+    // more after each run of that many successes. Timeouts shrink the range instead (below).
+    const maxConcurrency = Math.max(1, Math.floor(o.maxConcurrency ?? 8))
+    let concurrency = Math.min(maxConcurrency, Math.max(1, Math.floor(cp.concurrency ?? o.concurrency ?? 4)))
+    // Requests sent before the last cut don't cut again: one burst of 429s halves once
+    let epoch = 0
+    let streak = 0
+    const setConcurrency = (n: number) => {
+      concurrency = n
+      cp = { ...cp, concurrency: n }
+    }
+    const congested = (sentIn: number) => {
+      if (sentIn !== epoch) return
+      epoch++
+      streak = 0
+      if (concurrency > 1) setConcurrency(Math.ceil(concurrency / 2))
+    }
+    const succeeded = () => {
+      if (concurrency >= maxConcurrency || ++streak < concurrency) return
+      streak = 0
+      setConcurrency(concurrency + 1)
+    }
+
+    const fetchLogs = (fromBlock: bigint, toBlock: bigint, stop: AbortSignal) => {
+      const scoped = client.scope({ signal: stop })
+      let sentIn = epoch
+      return retry(
+        () => {
+          sentIn = epoch
+          return getLogs(scoped, {
             ...(o.address ? { address: o.address as Address | Address[] } : {}),
             ...(o.event ? { event: o.event as AbiEvent } : {}),
             ...(o.args ? { args: o.args as never } : {}),
             ...(o.strict !== undefined ? { strict: o.strict } : {}),
             fromBlock,
             toBlock,
-          } as never) as Promise<IndexedLog<TEvent>[]>,
-        // A range that times out is likely too large: shrink it instead
-        { retryable: (e) => !isTimeout(e) && classifyLogError(errorInfo(e)) === 'temporary' },
+          } as never) as Promise<IndexedLog<TEvent>[]>
+        },
+        {
+          signal: stop,
+          // A range that times out is likely too large: shrink it instead
+          retryable: (e) => {
+            if (isTimeout(e) || isAbort(e) || classifyLogError(errorInfo(e)) !== 'temporary') return false
+            congested(sentIn)
+            return true
+          },
+        },
       )
+    }
 
     const toEntries = async (logs: IndexedLog<TEvent>[], fromBlock: bigint, toBlock: bigint) => {
       const out: Entry<T>[] = []
@@ -546,6 +587,17 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       return next < 1n ? 1n : next
     }
 
+    type Fetched = { readonly logs: IndexedLog<TEvent>[] } | { readonly error: unknown }
+    interface Task {
+      readonly start: bigint
+      readonly end: bigint
+      readonly size: bigint
+      readonly stop: AbortController
+      readonly result: Promise<Fetched>
+    }
+
+    // Up to `concurrency` ranges in flight, handled in order: each is saved only after the ones
+    // before it, so the checkpoint never skips a range
     const chunks = async (
       direction: 'forward' | 'backward',
       lo: bigint,
@@ -556,44 +608,82 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       // shrinking, and its smaller size is never saved and holds only for this pass
       let timeoutCap: bigint | undefined
       let timeouts = 0
-      while (lo <= hi) {
-        const saved = BigInt(cp.chunkSize)
-        const size = timeoutCap !== undefined && timeoutCap < saved ? timeoutCap : saved
-        const start = direction === 'backward' && hi - size + 1n > lo ? hi - size + 1n : lo
-        const end = direction === 'forward' && lo + size - 1n < hi ? lo + size - 1n : hi
-        let logs: IndexedLog<TEvent>[]
-        try {
-          logs = await fetchLogs(start, end)
-        } catch (e) {
-          if (signal?.aborted) throw e
-          if (isTimeout(e)) {
-            const span = end - start + 1n
-            if (++timeouts >= 2 && span > 1n) {
-              timeoutCap = shrink(size, span, e)
-              timeouts = 0
-            } else if (span <= 1n) {
-              if (timeouts >= (o.retries ?? 8))
-                throw new ScanError(`Your RPC timed out even for one block: ${shortMessage(e)}`)
-              await sleep(Math.min(1000 * 2 ** (timeouts - 1), 8000), signal)
+      const queue: Task[] = []
+      // The edge of the next range to send: its end going backward, its start going forward
+      let next = direction === 'backward' ? hi : lo
+      const left = () => (direction === 'backward' ? next >= lo : next <= hi)
+
+      const launch = (start: bigint, end: bigint, size: bigint): Task => {
+        const stop = new AbortController()
+        const signals = signal ? [signal, stop.signal] : [stop.signal]
+        const result = fetchLogs(start, end, AbortSignal.any(signals)).then(
+          (logs): Fetched => ({ logs }),
+          (error: unknown): Fetched => ({ error }),
+        )
+        return { start, end, size, stop, result }
+      }
+      const fill = () => {
+        while (queue.length < concurrency && left()) {
+          const saved = BigInt(cp.chunkSize)
+          const size = timeoutCap !== undefined && timeoutCap < saved ? timeoutCap : saved
+          const start = direction === 'backward' ? (next - size + 1n > lo ? next - size + 1n : lo) : next
+          const end = direction === 'forward' ? (next + size - 1n < hi ? next + size - 1n : hi) : next
+          queue.push(launch(start, end, size))
+          next = direction === 'backward' ? start - 1n : end + 1n
+        }
+      }
+      const cancel = () => {
+        for (const t of queue.splice(0)) t.stop.abort()
+      }
+      // The size changed: drop every range in flight and start again from the first one
+      const restartAt = (t: Task) => {
+        cancel()
+        next = direction === 'backward' ? t.end : t.start
+      }
+
+      try {
+        for (fill(); queue.length; fill()) {
+          const task = queue[0]!
+          const fetched = await task.result
+          signal?.throwIfAborted()
+          if ('error' in fetched) {
+            const e = fetched.error
+            const span = task.end - task.start + 1n
+            if (isTimeout(e)) {
+              if (++timeouts >= 2 && span > 1n) {
+                timeoutCap = shrink(task.size, span, e)
+                timeouts = 0
+                restartAt(task)
+              } else {
+                if (span <= 1n) {
+                  if (timeouts >= (o.retries ?? 8))
+                    throw new ScanError(`Your RPC timed out even for one block: ${shortMessage(e)}`)
+                  await sleep(Math.min(1000 * 2 ** (timeouts - 1), 8000), signal)
+                }
+                queue[0] = launch(task.start, task.end, task.size)
+              }
+              continue
             }
+            const kind = classifyLogError(errorInfo(e))
+            if (kind === 'refused')
+              throw new ScanError(`Your RPC doesn't serve historical logs: ${shortMessage(e)}`)
+            if (kind !== 'range') throw new ScanError(`Your RPC kept failing: ${rpcMessage(e)}`)
+            cp = { ...cp, chunkSize: shrink(task.size, span, e).toString() }
+            timeouts = 0
+            restartAt(task)
             continue
           }
-          const kind = classifyLogError(errorInfo(e))
-          if (kind === 'refused')
-            throw new ScanError(`Your RPC doesn't serve historical logs: ${shortMessage(e)}`)
-          if (kind !== 'range') throw new ScanError(`Your RPC kept failing: ${rpcMessage(e)}`)
-          cp = { ...cp, chunkSize: shrink(size, end - start + 1n, e).toString() }
+          queue.shift()
           timeouts = 0
-          continue
+          succeeded()
+          const found = await toEntries(fetched.logs, task.start, task.end).catch((e: unknown) => {
+            if (signal?.aborted || e instanceof ScanError) throw e
+            throw new ScanError(`Couldn't read a log with map(): ${shortMessage(e)}`)
+          })
+          if (await onChunk(task.start, task.end, found)) return
         }
-        timeouts = 0
-        const found = await toEntries(logs, start, end).catch((e: unknown) => {
-          if (signal?.aborted || e instanceof ScanError) throw e
-          throw new ScanError(`Couldn't read a log with map(): ${shortMessage(e)}`)
-        })
-        if (await onChunk(start, end, found)) return
-        if (direction === 'forward') lo = end + 1n
-        else hi = start - 1n
+      } finally {
+        cancel()
       }
     }
 
