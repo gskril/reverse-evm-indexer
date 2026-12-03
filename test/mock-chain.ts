@@ -22,6 +22,8 @@ interface MockLog {
   data: Hex
 }
 
+type Filter = { address?: Address | Address[]; topics?: (Hex | Hex[] | null)[] }
+
 interface RpcFailure {
   code?: number
   status?: number
@@ -34,6 +36,9 @@ interface MockChainOptions {
   maxRange?: bigint
   rangeMessage?: string
   logTimestamps?: boolean
+  chainId?: number
+  /** Serve MIP-16's eth_queryLogs, with pages of at most this many blocks. */
+  queryPage?: bigint
 }
 
 const GENESIS = 1_600_000_000n
@@ -46,6 +51,8 @@ export class MockChain {
   maxRange: bigint
   rangeMessage: string
   logTimestamps: boolean
+  chainId: number
+  queryPage: bigint | undefined
   logs: MockLog[] = []
   code = new Map<Address, bigint>()
   calls: Record<string, number> = {}
@@ -63,6 +70,8 @@ export class MockChain {
     this.maxRange = o.maxRange ?? 10n ** 12n
     this.rangeMessage = o.rangeMessage ?? 'block range is too wide'
     this.logTimestamps = o.logTimestamps ?? false
+    this.chainId = o.chainId ?? 1
+    this.queryPage = o.queryPage
   }
 
   get finalized() {
@@ -122,7 +131,7 @@ export class MockChain {
     if (failure) throw failure
     switch (method) {
       case 'eth_chainId':
-        return '0x1'
+        return toHex(this.chainId)
       case 'eth_blockNumber':
         return toHex(this.head)
       case 'eth_getBlockByNumber': {
@@ -140,9 +149,7 @@ export class MockChain {
         return deployed !== undefined && n >= deployed ? '0x6080' : '0x'
       }
       case 'eth_getLogs': {
-        const [f] = params as [
-          { fromBlock: Hex; toBlock: Hex; address?: Address | Address[]; topics?: (Hex | Hex[] | null)[] },
-        ]
+        const [f] = params as [{ fromBlock: Hex; toBlock: Hex } & Filter]
         const from = BigInt(f.fromBlock)
         const to = BigInt(f.toBlock)
         this.ranges.push([from, to])
@@ -162,36 +169,60 @@ export class MockChain {
         }
         if (to - from + 1n > this.maxRange)
           throw { code: -32602, message: this.rangeMessage.replace('{n}', String(this.maxRange)) }
-        const addresses = f.address
-          ? (Array.isArray(f.address) ? f.address : [f.address]).map((a) => a.toLowerCase())
-          : undefined
-        return this.logs
-          .filter((l) => l.block >= from && l.block <= to && l.block <= this.head)
-          .filter((l) => !addresses || addresses.includes(l.address.toLowerCase()))
-          .filter((l) =>
-            (f.topics ?? []).every((t, i) => {
-              if (t === null || t === undefined) return true
-              const want = (Array.isArray(t) ? t : [t]).map((x) => x.toLowerCase())
-              return l.topics[i] !== undefined && want.includes(l.topics[i]!.toLowerCase())
-            }),
-          )
-          .sort((a, b) => (a.block === b.block ? a.logIndex - b.logIndex : a.block < b.block ? -1 : 1))
-          .map((l) => ({
-            address: l.address,
-            topics: l.topics,
-            data: l.data,
-            blockNumber: toHex(l.block),
-            blockHash: hashOf(l.block),
-            logIndex: toHex(l.logIndex),
-            transactionHash: pad(toHex(l.block * 1000n + BigInt(l.logIndex)), { size: 32 }),
-            transactionIndex: '0x0',
-            removed: false,
-            ...(this.logTimestamps ? { blockTimestamp: toHex(timestampOf(l.block)) } : {}),
-          }))
+        return this.match(from, to, f)
+      }
+      case 'eth_queryLogs': {
+        if (this.queryPage === undefined) throw { code: -32601, message: 'Method not found' }
+        const [q] = params as [
+          { order: 'asc' | 'desc'; fromBlock: Hex; toBlock: Hex; filter?: Filter; fields: { blocks?: string[] } },
+        ]
+        const desc = q.order === 'desc'
+        const [lo, hi] = desc ? [BigInt(q.toBlock), BigInt(q.fromBlock)] : [BigInt(q.fromBlock), BigInt(q.toBlock)]
+        const cursor = desc ? (hi - this.queryPage + 1n > lo ? hi - this.queryPage + 1n : lo) : lo + this.queryPage - 1n < hi ? lo + this.queryPage - 1n : hi
+        this.ranges.push(desc ? [cursor, hi] : [lo, cursor])
+        // Only the fields the indexer asks for: no `removed` or `blockTimestamp`
+        const logs = this.match(desc ? cursor : lo, desc ? hi : cursor, q.filter ?? {}).map(
+          ({ removed: _r, blockTimestamp: _t, ...l }: Record<string, unknown>) => l as { blockNumber: Hex },
+        )
+        if (desc) logs.reverse()
+        const numbers = [...new Set(logs.map((l) => l.blockNumber))]
+        return {
+          data: { logs, ...(q.fields.blocks ? { blocks: numbers.map((n) => ({ number: n, timestamp: toHex(timestampOf(BigInt(n))) })) } : {}) },
+          cursorBlock: { number: toHex(cursor), hash: hashOf(cursor) },
+        }
       }
       default:
         throw { code: -32601, message: `method ${method} not found` }
     }
+  }
+
+  private match(from: bigint, to: bigint, f: Filter) {
+    const addresses = f.address
+      ? (Array.isArray(f.address) ? f.address : [f.address]).map((a) => a.toLowerCase())
+      : undefined
+    return this.logs
+      .filter((l) => l.block >= from && l.block <= to && l.block <= this.head)
+      .filter((l) => !addresses || addresses.includes(l.address.toLowerCase()))
+      .filter((l) =>
+        (f.topics ?? []).every((t, i) => {
+          if (t === null || t === undefined) return true
+          const want = (Array.isArray(t) ? t : [t]).map((x) => x.toLowerCase())
+          return l.topics[i] !== undefined && want.includes(l.topics[i]!.toLowerCase())
+        }),
+      )
+      .sort((a, b) => (a.block === b.block ? a.logIndex - b.logIndex : a.block < b.block ? -1 : 1))
+      .map((l) => ({
+        address: l.address,
+        topics: l.topics,
+        data: l.data,
+        blockNumber: toHex(l.block),
+        blockHash: hashOf(l.block),
+        logIndex: toHex(l.logIndex),
+        transactionHash: pad(toHex(l.block * 1000n + BigInt(l.logIndex)), { size: 32 }),
+        transactionIndex: '0x0',
+        removed: false,
+        ...(this.logTimestamps ? { blockTimestamp: toHex(timestampOf(l.block)) } : {}),
+      }))
   }
 
   client(url = 'mock://rpc') {

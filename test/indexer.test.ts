@@ -398,6 +398,48 @@ describe('options', () => {
     const fixed = await indexer(headers, { dbName, timestamps: true }).run()
     expect(fixed.entries.map((e) => e.timestamp)).toEqual(ALL.map(timestampOf))
   })
+
+  it('uses eth_queryLogs on Monad where the RPC has it, and eth_getLogs where it fails', async () => {
+    const c = chain(30_000n, { chainId: 143, queryPage: 7_000n })
+    // A range it hasn't indexed yet (the tip here) doesn't count against it
+    c.fail('eth_queryLogs', { code: -32001, message: 'block range outside of availability window' })
+    const ix = indexer(c, { map: (log: { removed: boolean }) => (log.removed ? undefined : {}) })
+    const first = await ix.run()
+    expect(blocks(first.entries)).toEqual(ALL)
+    // Timestamps come with every page, even without `timestamps`
+    expect(first.entries.map((e) => e.timestamp)).toEqual(ALL.map(timestampOf))
+    expect(c.calls.eth_getLogs).toBe(1)
+    expect(c.calls.eth_getBlockByHash).toBeUndefined()
+    // The tip from eth_getLogs, then pages the RPC sized from the finalized block down to the floor
+    expect(c.ranges.slice(0, 3)).toEqual([[29_991n, 30_000n], [22_991n, 29_990n], [15_991n, 22_990n]])
+
+    // A failure on an RPC that has served it before uses eth_getLogs for the rest of that pass only
+    c.head = 31_000n
+    c.addTransfer(30_500n, TOKEN, BOB, ALICE, 1n)
+    c.fail('eth_queryLogs', { code: -32000, message: 'oops' })
+    const second = await ix.run()
+    expect(blocks(second.entries)).toEqual([30_500n, ...ALL])
+    expect(c.calls.eth_getLogs).toBe(2)
+    expect(c.calls.eth_queryLogs).toBe(8)
+
+    // A Monad RPC without it costs one request per indexer, then everything goes to eth_getLogs
+    const without = chain(30_000n, { chainId: 143 })
+    const plain = indexer(without)
+    await plain.run()
+    await plain.run()
+    expect(without.calls.eth_queryLogs).toBe(1)
+
+    // Nor does a rate limit: only that pass (the tip) uses eth_getLogs
+    const limited = chain(30_000n, { chainId: 143, queryPage: 7_000n })
+    limited.fail('eth_queryLogs', { status: 429, message: 'Too Many Requests' })
+    expect(blocks((await indexer(limited).run()).entries)).toEqual(ALL)
+    expect([limited.calls.eth_getLogs, limited.calls.eth_queryLogs]).toEqual([1, 6])
+
+    // Other chains never try it, even where the RPC has it
+    const other = chain(30_000n, { queryPage: 7_000n })
+    expect(blocks((await indexer(other).run()).entries)).toEqual(ALL)
+    expect(other.calls.eth_queryLogs).toBeUndefined()
+  })
 })
 
 describe('floors', () => {

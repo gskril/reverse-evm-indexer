@@ -1,7 +1,19 @@
 // Each run: forward from the stored finalized head to the new finalized block, then the unsaved
 // tip window, then backward to the floor. One scan per id at a time (Web Locks); other callers
 // follow it over a BroadcastChannel and run once the lock frees.
-import type { AbiEvent, Address, Client, GetLogsParameters, GetLogsReturnType, Hex } from 'viem'
+import {
+  type AbiEvent,
+  type Address,
+  type Client,
+  type GetLogsParameters,
+  type GetLogsReturnType,
+  type Hex,
+  type RpcLog,
+  encodeEventTopics,
+  formatLog,
+  numberToHex,
+  parseEventLogs,
+} from 'viem'
 import { getBlock, getBlockNumber, getChainId, getLogs } from 'viem/actions'
 
 import { classifyLogError, errorInfo, isAbort, isTimeout, rangeHint, shortMessage } from './errors'
@@ -96,6 +108,9 @@ const rpcMessage = (e: unknown) => {
     ? `${m} (the RPC is unreachable, or doesn't allow requests from this site)`
     : m
 }
+
+/** Monad mainnet and testnet. */
+const MIP16_CHAINS = [143, 10143]
 
 const NO_LOCKS = "This browser doesn't support Web Locks, which reverse-evm-indexer needs."
 const CHANGED = 'This scan was changed or deleted elsewhere (another tab, or a reset), so this run stopped.'
@@ -199,6 +214,8 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
   private readonly lockName: string
   /** Block timestamps by block hash (by number when the RPC gives no hash), across runs. */
   private readonly timestamps = new Map<string, bigint>()
+  /** Whether each RPC (by URL, else by client) answers eth_queryLogs: unknown until it's tried. */
+  private readonly queryLogs = new Map<unknown, boolean>()
 
   constructor(private readonly opts: ReverseIndexerOptions<TEvent, T>) {
     this.version = opts.version ?? 1
@@ -539,6 +556,82 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       )
     }
 
+    // MIP-16's eth_queryLogs: the RPC picks each page's size and joins the block timestamps.
+    // Only tried on Monad (mainnet, testnet) while MIP-16 is a draft. `null` means the RPC doesn't have it (or failed), so the caller uses eth_getLogs instead
+    const queryKey = transport.url ?? rpc
+    const topics = o.event
+      ? encodeEventTopics({ abi: [o.event], eventName: o.event.name, args: o.args } as never)
+      : []
+    const queryLogs = async (direction: 'forward' | 'backward', lo: bigint, hi: bigint) => {
+      const backward = direction === 'backward'
+      const known = this.queryLogs.get(queryKey) === true
+      try {
+        const res = (await retry(
+          () =>
+            client.request(
+              {
+                method: 'eth_queryLogs',
+                params: [
+                  {
+                    order: backward ? 'desc' : 'asc',
+                    fromBlock: numberToHex(backward ? hi : lo),
+                    toBlock: numberToHex(backward ? lo : hi),
+                    ...(o.address || topics.length
+                      ? { filter: { ...(o.address ? { address: o.address } : {}), ...(topics.length ? { topics } : {}) } }
+                      : {}),
+                    fields: {
+                      logs: ['address', 'blockHash', 'blockNumber', 'transactionHash', 'transactionIndex', 'logIndex', 'topics', 'data'],
+                      blocks: ['number', 'timestamp'],
+                    },
+                  },
+                ],
+              } as never,
+              { retryCount: 0 },
+            ),
+          {
+            // One try until it has worked: an RPC without it may time out or rate-limit instead of refusing
+            ...(known ? {} : { times: 1 }),
+            retryable: (e) => {
+              const { timeout, status, code } = errorInfo(e)
+              return !!timeout || status === 429 || code === 429
+            },
+          },
+        )) as { data?: { logs?: RpcLog[]; blocks?: { number: Hex; timestamp: Hex }[] }; cursorBlock?: { number?: Hex } }
+        const cursor = BigInt(res.cursorBlock?.number ?? -1)
+        const start = backward ? cursor : lo
+        const end = backward ? hi : cursor
+        const rpcLogs = res.data?.logs
+        if (
+          !Array.isArray(rpcLogs) ||
+          cursor < lo ||
+          cursor > hi ||
+          rpcLogs.some(
+            (l) => !l.blockNumber || !l.logIndex || !l.transactionHash || BigInt(l.blockNumber) < start || BigInt(l.blockNumber) > end,
+          )
+        )
+          throw new Error('malformed page')
+        const times = new Map((res.data?.blocks ?? []).map((b) => [BigInt(b.number), b.timestamp]))
+        const formatted = rpcLogs.map((l) =>
+          formatLog({ ...l, removed: false, blockTimestamp: times.get(BigInt(l.blockNumber!)) }),
+        )
+        const logs = (
+          o.event
+            ? parseEventLogs({ abi: [o.event], args: o.args as never, logs: formatted, strict: o.strict ?? false })
+            : formatted
+        ) as IndexedLog<TEvent>[]
+        this.queryLogs.set(queryKey, true)
+        return { logs, start, end }
+      } catch (e) {
+        if (signal?.aborted) throw e
+        // Gone for good on "method not found", or on any first failure except a rate limit or a
+        // range the RPC hasn't indexed yet; any other failure only sends the rest of this pass to eth_getLogs
+        const { code, status } = errorInfo(e)
+        if (code === -32601 || code === -32004 || (!known && code !== -32001 && code !== 429 && status !== 429))
+          this.queryLogs.set(queryKey, false)
+        return null
+      }
+    }
+
     const toEntries = async (logs: IndexedLog<TEvent>[], fromBlock: bigint, toBlock: bigint) => {
       const out: Entry<T>[] = []
       const seen = new Set<string>()
@@ -575,6 +668,12 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         .sort(byNewest)
     }
 
+    const read = (logs: IndexedLog<TEvent>[], start: bigint, end: bigint) =>
+      toEntries(logs, start, end).catch((e: unknown) => {
+        if (signal?.aborted || e instanceof ScanError) throw e
+        throw new ScanError(`Couldn't read a log with map(): ${shortMessage(e)}`)
+      })
+
     const matches = (entries: readonly Entry<T>[]) => !!o.stopWhen && entries.some((e) => o.stopWhen!(e))
 
     const shrink = (size: bigint, span: bigint, e: unknown) => {
@@ -608,6 +707,17 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       // shrinking, and its smaller size is never saved and holds only for this pass
       let timeoutCap: bigint | undefined
       let timeouts = 0
+      // eth_queryLogs pages one after another, each from the last one's cursor; a failure sends
+      // the rest of this pass to eth_getLogs
+      if (MIP16_CHAINS.includes(cp.chainId!) && this.queryLogs.get(queryKey) !== false)
+        while (lo <= hi) {
+          const page = await queryLogs(direction, lo, hi)
+          if (!page) break
+          if (await onChunk(page.start, page.end, await read(page.logs, page.start, page.end))) return
+          if (direction === 'forward') lo = page.end + 1n
+          else hi = page.start - 1n
+        }
+
       const queue: Task[] = []
       // The edge of the next range to send: its end going backward, its start going forward
       let next = direction === 'backward' ? hi : lo
@@ -676,11 +786,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
           queue.shift()
           timeouts = 0
           succeeded()
-          const found = await toEntries(fetched.logs, task.start, task.end).catch((e: unknown) => {
-            if (signal?.aborted || e instanceof ScanError) throw e
-            throw new ScanError(`Couldn't read a log with map(): ${shortMessage(e)}`)
-          })
-          if (await onChunk(task.start, task.end, found)) return
+          if (await onChunk(task.start, task.end, await read(fetched.logs, task.start, task.end))) return
         }
       } finally {
         cancel()
