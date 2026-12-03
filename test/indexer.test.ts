@@ -309,8 +309,8 @@ describe('options', () => {
     expect(fixed.entries.map((e) => e.timestamp)).toEqual(ALL.map(timestampOf))
   })
 
-  it('uses eth_queryLogs where the RPC has it, and eth_getLogs where it fails', async () => {
-    const c = chain(30_000n, { queryPage: 7_000n })
+  it('uses eth_queryLogs on Monad where the RPC has it, and eth_getLogs where it fails', async () => {
+    const c = chain(30_000n, { chainId: 143, queryPage: 7_000n })
     // A range it hasn't indexed yet (the tip here) doesn't count against it
     c.fail('eth_queryLogs', { code: -32001, message: 'block range outside of availability window' })
     const ix = indexer(c, { map: (log: { removed: boolean }) => (log.removed ? undefined : {}) })
@@ -332,12 +332,17 @@ describe('options', () => {
     expect(c.calls.eth_getLogs).toBe(2)
     expect(c.calls.eth_queryLogs).toBe(8)
 
-    // An RPC without it costs one request per indexer, then everything goes to eth_getLogs
-    const without = chain()
+    // A Monad RPC without it costs one request per indexer, then everything goes to eth_getLogs
+    const without = chain(30_000n, { chainId: 143 })
     const plain = indexer(without)
     await plain.run()
     await plain.run()
     expect(without.calls.eth_queryLogs).toBe(1)
+
+    // Other chains never try it, even where the RPC has it
+    const other = chain(30_000n, { queryPage: 7_000n })
+    expect(blocks((await indexer(other).run()).entries)).toEqual(ALL)
+    expect(other.calls.eth_queryLogs).toBeUndefined()
   })
 })
 

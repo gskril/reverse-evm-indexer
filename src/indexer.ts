@@ -105,6 +105,9 @@ const rpcMessage = (e: unknown) => {
     : m
 }
 
+/** Monad mainnet and testnet. */
+const MIP16_CHAINS = [143, 10143]
+
 const NO_LOCKS = "This browser doesn't support Web Locks, which reverse-evm-indexer needs."
 const CHANGED = 'This scan was changed or deleted elsewhere (another tab, or a reset), so this run stopped.'
 
@@ -513,7 +516,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       )
 
     // MIP-16's eth_queryLogs: the RPC picks each page's size and joins the block timestamps.
-    // `null` means the RPC doesn't have it (or failed), so the caller uses eth_getLogs instead
+    // Only tried on Monad (mainnet, testnet) while MIP-16 is a draft. `null` means the RPC doesn't have it (or failed), so the caller uses eth_getLogs instead
     const queryKey = transport.url ?? rpc
     const topics = o.event
       ? encodeEventTopics({ abi: [o.event], eventName: o.event.name, args: o.args } as never)
@@ -645,7 +648,7 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
       // shrinking, and its smaller size is never saved and holds only for this pass
       let timeoutCap: bigint | undefined
       let timeouts = 0
-      let query = this.queryLogs.get(queryKey) !== false
+      let query = MIP16_CHAINS.includes(cp.chainId!) && this.queryLogs.get(queryKey) !== false
       const step = async (start: bigint, end: bigint, logs: IndexedLog<TEvent>[]) => {
         const found = await toEntries(logs, start, end).catch((e: unknown) => {
           if (signal?.aborted || e instanceof ScanError) throw e

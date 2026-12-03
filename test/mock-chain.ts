@@ -36,6 +36,7 @@ interface MockChainOptions {
   maxRange?: bigint
   rangeMessage?: string
   logTimestamps?: boolean
+  chainId?: number
   /** Serve MIP-16's eth_queryLogs, with pages of at most this many blocks. */
   queryPage?: bigint
 }
@@ -50,6 +51,7 @@ export class MockChain {
   maxRange: bigint
   rangeMessage: string
   logTimestamps: boolean
+  chainId: number
   queryPage: bigint | undefined
   logs: MockLog[] = []
   code = new Map<Address, bigint>()
@@ -64,6 +66,7 @@ export class MockChain {
     this.maxRange = o.maxRange ?? 10n ** 12n
     this.rangeMessage = o.rangeMessage ?? 'block range is too wide'
     this.logTimestamps = o.logTimestamps ?? false
+    this.chainId = o.chainId ?? 1
     this.queryPage = o.queryPage
   }
 
@@ -124,7 +127,7 @@ export class MockChain {
     if (failure) throw failure
     switch (method) {
       case 'eth_chainId':
-        return '0x1'
+        return toHex(this.chainId)
       case 'eth_blockNumber':
         return toHex(this.head)
       case 'eth_getBlockByNumber': {
