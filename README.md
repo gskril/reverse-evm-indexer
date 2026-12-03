@@ -8,6 +8,7 @@ Index EVM logs in the browser, newest first, using only an RPC URL the user prov
 - **Resumable.** Every chunk is saved to IndexedDB along with its checkpoint in one transaction. A scan can stop anywhere (closed tab, refused RPC), and the next run fetches only new blocks before carrying on down.
 - **Reorg-free.** Only finalized blocks are saved. The blocks above the finalized block (the tip window) are fetched fresh on every run and never stored. A reorg during a run can briefly show an orphaned tip entry; the next run replaces it.
 - **Works with any RPC.** Range errors and `eth_getLogs` timeouts shrink the chunk tenfold (1M, 100k, 10k…), or straight to the limit the RPC names in its error message. Temporary errors are retried for about a minute. Refusals (pruned node, no archive access) end the run with a readable message.
+- **Several ranges at once.** Up to 8 `eth_getLogs` requests are in flight, saved strictly in order. 429s and other temporary errors halve the number; it grows back one at a time as requests succeed, and is remembered per RPC.
 - **Uses `eth_queryLogs` on Monad where it exists.** While [MIP-16](https://github.com/monad-xyz/MIPs/blob/main/MIPs/MIP-16.md) is a draft, it's only tried on Monad mainnet and testnet. RPCs that serve it (e.g. `rpc2.monad.xyz`) size each page themselves and return block timestamps with the logs. A Monad RPC that refuses (or fails) the first request, a single try, gets `eth_getLogs` from then on. An RPC that has served it and fails later gets `eth_getLogs` for the rest of that pass.
 - **One scan per origin.** A Web Lock lets one tab or worker scan an id. Others follow its progress over a BroadcastChannel and take over if it stops.
 - **Versioned.** If you bump `version`, the old version's data is deleted and the scan re-indexes from scratch.
@@ -65,6 +66,8 @@ const result = await indexer.run({
 | `stopWhen` | `(entry) => boolean`. Means nothing older than the matching entry is needed, e.g. the event that created the contract you're watching. A match in a saved range ends the scan for good (`complete: true`). A match in the unsaved tip window only skips this run's backward scan. |
 | `timestamps` | Read block timestamps for logs that don't include them (`eth_queryLogs` always includes them): one header request per block, 8 at a time, remembered by block hash. If a header can't be read, that range fails and the next run tries again, so saved entries always have their timestamp. |
 | `initialChunkSize` | Default `1_000_000n`. |
+| `concurrency` | Default `4`. How many `eth_getLogs` requests to send at once with an RPC the scan hasn't learned about yet. |
+| `maxConcurrency` | Default `8`. The most requests in flight. `1` scans one range at a time. |
 | `fallbackDepth` | Default `96n`. How far behind the tip to treat as final, used only when the RPC's error explicitly says it doesn't know the `finalized` tag (any other failure is retried, then ends the run). This is an assumption, not a guarantee: on chains without real finality, pick a depth you trust. |
 | `retries` | Default `8` attempts for temporary errors (1 s, 2 s, 4 s, then 8 s apart). |
 | `storage` | For tests: `memoryStorage()`. Default IndexedDB (see [Storage and versions](#storage-and-versions)). |
@@ -138,7 +141,7 @@ Snapshots are structured-cloneable, so they can be posted straight from the work
 - **The library's storage format changes:** it does the same thing.
 - **The database layout itself changes:** opening the database drops every store and recreates it. Tabs still open on the old layout lose their connection, so they can't write over the new data.
 - `reset()` deletes every version of an id, holding the lock, so it waits for a running scan to finish. `reset({ when })` asks `when` once it holds the lock and keeps everything if it returns false: use it when the reason to delete might go away while waiting (the user turned the feature back on in another tab).
-- The learned chunk size is stored for the RPC last used, keyed by a hash of the URL rather than the URL itself, since URLs often contain API keys. Switching RPC starts again from the initial size.
+- The learned chunk size and number of requests in flight are stored for the RPC last used, keyed by a hash of the URL rather than the URL itself, since URLs often contain API keys. Switching RPC starts again from `initialChunkSize` and `concurrency`.
 - Each run checks the RPC's chain ID against the client's `chain` (if set) and the chain the scan was saved from, and stops with an error on a mismatch.
 
 ## Example
@@ -165,4 +168,6 @@ The e2e test needs Chromium. It uses Playwright's cached browser (`~/.cache/ms-p
 
 - **Aborting cancels the request in flight only over HTTP.** viem's WebSocket transport ignores the signal: the run still ends at once, but the request completes in the background.
 - **`reset()` waits for a running scan of the id**, including one in another tab. Pass a `signal` to give up waiting.
+- **A cut in requests in flight applies to new ranges.** Ranges already sent still retry their own temporary errors. A burst of errors from requests sent together counts as one cut.
+- **`stopWhen` can fetch a few ranges too many.** Ranges already in flight below the match are cancelled, not saved.
 - **Chunk sizes only shrink.** After a dense range forces a small chunk, that size is kept for that RPC until its URL changes.
