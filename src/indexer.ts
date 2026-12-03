@@ -582,10 +582,11 @@ export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T =
         return { logs, start, end }
       } catch (e) {
         if (signal?.aborted) throw e
-        // Gone for good on "method not found", or on any first failure except a range the RPC
-        // hasn't indexed yet; any other failure only sends the rest of this pass to eth_getLogs
-        const { code } = errorInfo(e)
-        if (code === -32601 || code === -32004 || (!known && code !== -32001)) this.queryLogs.set(queryKey, false)
+        // Gone for good on "method not found", or on any first failure except a rate limit or a
+        // range the RPC hasn't indexed yet; any other failure only sends the rest of this pass to eth_getLogs
+        const { code, status } = errorInfo(e)
+        if (code === -32601 || code === -32004 || (!known && code !== -32001 && code !== 429 && status !== 429))
+          this.queryLogs.set(queryKey, false)
         return null
       }
     }

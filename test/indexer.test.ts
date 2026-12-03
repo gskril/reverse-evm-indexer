@@ -339,6 +339,12 @@ describe('options', () => {
     await plain.run()
     expect(without.calls.eth_queryLogs).toBe(1)
 
+    // Nor does a rate limit: only that pass (the tip) uses eth_getLogs
+    const limited = chain(30_000n, { chainId: 143, queryPage: 7_000n })
+    limited.fail('eth_queryLogs', { status: 429, message: 'Too Many Requests' })
+    expect(blocks((await indexer(limited).run()).entries)).toEqual(ALL)
+    expect([limited.calls.eth_getLogs, limited.calls.eth_queryLogs]).toEqual([1, 6])
+
     // Other chains never try it, even where the RPC has it
     const other = chain(30_000n, { queryPage: 7_000n })
     expect(blocks((await indexer(other).run()).entries)).toEqual(ALL)
