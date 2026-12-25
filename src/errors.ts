@@ -7,13 +7,19 @@ export interface ErrorInfo {
   readonly timeout?: boolean
 }
 
-/** Codes and messages from the whole `cause` chain: viem nests the transport's error. */
-export function errorInfo(e: unknown): ErrorInfo {
+/** The error and its `cause` chain: viem nests the transport's error. */
+export function causes(e: unknown): unknown[] {
   const chain: unknown[] = []
   for (let cur = e, i = 0; cur && i < 10; i++) {
     chain.push(cur)
     cur = (cur as { cause?: unknown }).cause
   }
+  return chain
+}
+
+/** Codes and messages from the whole `cause` chain. */
+export function errorInfo(e: unknown): ErrorInfo {
+  const chain = causes(e)
   const find = (key: 'code' | 'status') =>
     chain
       .map((c) => (c as Record<string, unknown>)[key])
@@ -90,13 +96,8 @@ export function shortMessage(e: unknown): string {
   return (m.split('\n')[0] ?? '').slice(0, 300)
 }
 
-const named = (e: unknown, name: string) => {
-  for (let cur = e, i = 0; cur && i < 10; i++) {
-    if ((cur as { name?: unknown }).name === name) return true
-    cur = (cur as { cause?: unknown }).cause
-  }
-  return false
-}
+const named = (e: unknown, name: string) =>
+  causes(e).some((c) => (c as { name?: unknown }).name === name)
 
 export const isAbort = (e: unknown) => named(e, 'AbortError')
 /** viem's request timeout. */

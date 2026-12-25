@@ -16,7 +16,7 @@ import {
 } from 'viem'
 import { getBlock, getBlockNumber, getChainId, getLogs } from 'viem/actions'
 
-import { classifyLogError, errorInfo, isAbort, isTimeout, rangeHint, shortMessage } from './errors'
+import { causes, classifyLogError, errorInfo, isAbort, isTimeout, rangeHint, shortMessage } from './errors'
 import {
   ConflictError,
   FORMAT,
@@ -198,12 +198,10 @@ const TEMPORARY = /temporar|rate.?limit|try again|timeout|timed out|busy|overloa
 function tagUnsupported(e: unknown): boolean {
   const info = errorInfo(e)
   if (info.status !== undefined || info.code === 429 || TEMPORARY.test(info.message)) return false
-  for (let cur = e, i = 0; cur && i < 10; i++) {
-    const details = (cur as { details?: unknown }).details
-    if (typeof details === 'string' && TAG.test(details) && REJECTED.test(details)) return true
-    cur = (cur as { cause?: unknown }).cause
-  }
-  return false
+  return causes(e).some((c) => {
+    const details = (c as { details?: unknown }).details
+    return typeof details === 'string' && TAG.test(details) && REJECTED.test(details)
+  })
 }
 
 export class ReverseIndexer<TEvent extends AbiEvent | undefined = undefined, T = IndexedLog<TEvent>> {
