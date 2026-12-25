@@ -32,7 +32,6 @@ interface RpcFailure {
 
 interface MockChainOptions {
   head: bigint
-  finalityDepth?: bigint | undefined
   maxRange?: bigint
   rangeMessage?: string
   logTimestamps?: boolean
@@ -47,7 +46,6 @@ const hashOf = (block: bigint) => pad(toHex(block), { size: 32 })
 
 export class MockChain {
   head: bigint
-  finalityDepth: bigint | undefined
   maxRange: bigint
   rangeMessage: string
   logTimestamps: boolean
@@ -66,7 +64,6 @@ export class MockChain {
 
   constructor(o: MockChainOptions) {
     this.head = o.head
-    this.finalityDepth = 'finalityDepth' in o ? o.finalityDepth : 10n
     this.maxRange = o.maxRange ?? 10n ** 12n
     this.rangeMessage = o.rangeMessage ?? 'block range is too wide'
     this.logTimestamps = o.logTimestamps ?? false
@@ -75,8 +72,7 @@ export class MockChain {
   }
 
   get finalized() {
-    if (this.finalityDepth === undefined) return undefined
-    return this.head > this.finalityDepth ? this.head - this.finalityDepth : 0n
+    return this.head > 10n ? this.head - 10n : 0n
   }
 
   addTransfer(block: bigint, address: Address, from: Address, to: Address, value: bigint) {
@@ -118,11 +114,8 @@ export class MockChain {
     }
   }
 
-  private resolveTag(tag: string): bigint | undefined {
-    if (tag === 'latest' || tag === 'pending') return this.head
-    if (tag === 'finalized' || tag === 'safe') return this.finalized
-    if (tag === 'earliest') return 0n
-    return BigInt(tag)
+  private resolveTag(tag: string): bigint {
+    return tag === 'finalized' ? this.finalized : BigInt(tag)
   }
 
   async request(method: string, params: unknown[] = [], signal?: AbortSignal): Promise<unknown> {
@@ -136,7 +129,6 @@ export class MockChain {
         return toHex(this.head)
       case 'eth_getBlockByNumber': {
         const n = this.resolveTag(params[0] as string)
-        if (n === undefined) throw { code: -32602, message: `invalid block tag ${params[0]}` }
         if (n > this.head) return null
         return this.block(n)
       }
@@ -144,7 +136,7 @@ export class MockChain {
         return this.block(BigInt(params[0] as string))
       case 'eth_getCode': {
         const [address, tag] = params as [Address, string]
-        const n = this.resolveTag(tag) ?? this.head
+        const n = this.resolveTag(tag)
         const deployed = this.code.get(address.toLowerCase() as Address)
         return deployed !== undefined && n >= deployed ? '0x6080' : '0x'
       }
