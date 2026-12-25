@@ -85,7 +85,6 @@ try {
   const executablePath = chromiumPath()
   browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}) })
   const context = await browser.newContext()
-  const expectedBlocks = TRANSFER_BLOCKS.filter((b) => b >= FLOOR)
 
   console.log('two tabs start at once')
   const a = await context.newPage()
@@ -99,10 +98,10 @@ try {
   await waitStatus(a, ['done'])
   await waitStatus(b, ['done'])
   const listA = await items(a)
-  assert(listA.length === expectedBlocks.length, `found ${expectedBlocks.length} transfers`)
-  assert(listA[0]!.includes(`block ${expectedBlocks.at(-1)}`), 'newest first, including the tip window')
+  assert(listA.length === TRANSFER_BLOCKS.length, `found ${TRANSFER_BLOCKS.length} transfers`)
+  assert(listA[0]!.includes(`block ${TRANSFER_BLOCKS.at(-1)}`), 'newest first, including the tip window')
   assert(JSON.stringify(await items(b)) === JSON.stringify(listA), 'both tabs show the same result')
-  const saved = chain.ranges.filter(([, y]) => y <= chain.finalized!)
+  const saved = chain.ranges.filter(([, y]) => y <= chain.finalized)
   const keys = saved.map(([x, y]) => `${x}-${y}`)
   assert(new Set(keys).size === keys.length, `no saved range fetched twice (${chain.ranges.length} eth_getLogs)`)
   assert(chain.ranges.some(([x, y]) => y - x + 1n === 5_000n), "shrank to the RPC's 5,000-block hint")
@@ -113,7 +112,7 @@ try {
   chain.ranges = []
   await a.goto(url(mockParams))
   await waitStatus(a, ['saved'])
-  assert((await items(a)).length === expectedBlocks.length - 1, 'shows the saved scan before fetching (tip excluded)')
+  assert((await items(a)).length === TRANSFER_BLOCKS.length - 1, 'shows the saved scan before fetching (tip excluded)')
   assert(chain.ranges.length === 0, 'reading the saved scan makes no requests')
   await a.click('button[type=submit]')
   await waitStatus(a, ['done'])
@@ -134,8 +133,8 @@ try {
   const before = chain.ranges.length
   await a.click('button[type=submit]')
   await waitStatus(a, ['done'])
-  assert((await items(a)).length === expectedBlocks.length, 'finishes the scan')
-  const resumed = chain.ranges.slice(before).filter(([, y]) => y <= chain.finalized!)
+  assert((await items(a)).length === TRANSFER_BLOCKS.length, 'finishes the scan')
+  const resumed = chain.ranges.slice(before).filter(([, y]) => y <= chain.finalized)
   const fetched = new Set(chain.ranges.slice(0, before).map(([x, y]) => `${x}-${y}`))
   const again = resumed.filter(([x, y]) => fetched.has(`${x}-${y}`))
   // The chunk in flight when it stopped wasn't saved
@@ -153,7 +152,7 @@ try {
   await waitStatus(c, ['scanning'])
   assert(true, 'the following tab takes over')
   await waitStatus(c, ['done'])
-  assert((await items(c)).length === expectedBlocks.length, 'and finishes the scan')
+  assert((await items(c)).length === TRANSFER_BLOCKS.length, 'and finishes the scan')
   await c.close()
 
   if (process.argv.includes('--real')) {
